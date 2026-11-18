@@ -1,0 +1,512 @@
+---
+title: "Traffic Collisions, Socioeconomic Characteristics, and Spatial Pattern in Toronto"
+author: "Galal Hassan"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+
+library(sf)        # spatial data handling (points + polygons)
+library(spatstat)  # point pattern analysis (density, K-function, etc.)
+library(spdep)     # Moran's I, LISA, spatial weights
+library(ggplot2)   # plotting
+library(dplyr)     # data wrangling
+library(tidyr)     # more tidy work and data processing
+library(stringr)   # making sure neighborhood IDs match (1 vs 001)
+library(readxl)    # reads the census profile .xlsx in Section 1.3
+```
+
+
+```{r}
+collisions_raw <- read.csv("data/Traffic_Collisions_Open_Data_8128730402587031536.csv")
+
+collisions_raw <- collisions_raw %>%
+  rename(longitude = LONG_WGS84, latitude = LAT_WGS84) %>%
+  filter(
+    !is.na(longitude), !is.na(latitude),
+    longitude != 0, latitude != 0    # drops rows with masked/missing coordinates
+  ) %>%
+  mutate(
+    # Indicator columns are character "YES"/"NO"/"N/R"/"" , a collision can
+    # involve more than one party type, so priority order matters:
+    # pedestrian > cyclist > motorcyclist > everything else (car/passenger-only).
+    party_type = case_when(
+      PEDESTRIAN == "YES" ~ "Pedestrian",
+      BICYCLE    == "YES" ~ "Cyclist",
+      MOTORCYCLE == "YES" ~ "Motorcycle",
+      TRUE                 ~ "Motor Vehicle"
+    )
+  )
+
+nrow(collisions_raw)
+table(collisions_raw$party_type)
+head(collisions_raw)
+```
+
+## 1.2 Neighbourhood boundaries (polygon data)
+
+**Source:** City of Toronto "Neighbourhood 2022" boundaries (the 158-area
+structure introduced April 2021), live from the City's ArcGIS REST
+endpoint and cached locally. Its `AREA_SHORT_CODE` field matches the
+collisions data's `HOOD_158` column exactly (both zero-padded),
+so collisions are joined to neighbourhoods by ID directly.
+
+```{r}
+boundary_url  <- "https://gis.toronto.ca/arcgis/rest/services/cot_geospatial26/FeatureServer/71/query?where=1=1&outFields=*&outSR=4326&f=geojson"
+boundary_path <- "data/toronto_neighbourhoods.geojson"
+
+if (!file.exists(boundary_path)) {
+  # I ran into issues with R opening the link, even though the link worked in browser, extend timeout time if R fails to   # fetch the data
+  options(timeout = 120)
+  download.file(boundary_url, destfile = boundary_path, mode = "wb", method = "libcurl")
+}
+
+neighbourhoods <- st_read(boundary_path) %>%
+  rename(neighbourhood_id = AREA_SHORT_CODE, neighbourhood_name = AREA_NAME) %>%
+  select(neighbourhood_id, neighbourhood_name, geometry) %>%
+  st_transform(26917)  # NAD83 UTM Zone 17N (metres), needed for spatstat
+                         # projected coordinates, not lat/long degrees; I 
+                         # also do the same to collisions_sf in Section 2
+                         # via st_transform(collisions_sf, st_crs(neighbourhoods))
+
+# Quick check before relying on this for joins later: do the ID formats
+# actually match ("042" vs "42" would mess up the join)
+sort(unique(neighbourhoods$neighbourhood_id))[1:10]
+sort(unique(collisions_raw$HOOD_158))[1:10]
+
+plot(st_geometry(neighbourhoods), border = "grey60", main = "Toronto neighbourhoods (158-area boundaries)")
+```
+
+
+## 1.3 Socioeconomic covariates (income, population density)
+
+**Source:** City of Toronto Neighbourhood Profiles, 2021 Census
+(158-neighbourhood model), Downloaded from: https://ckan0.cf.opendata.inter.prod-toronto.ca/dataset/6e19a90f-971c-46b3-852c-0c48c436d1fc/resource/19d4a806-7385-4889-acf2-256f1e079060/download/nbhd_2021_census_profile_full_158model.xlsx. a wide-format spreadsheet (one column per
+neighbourhood, one row per census characteristic), processed below into a
+tidy `neighbourhood_id` / `population` / `median_income` table. Population
+density is computed in Section 3 from this population figure and each
+neighbourhood's polygon area.
+
+```{r}
+# City of Toronto Neighbourhood Profiles, 2021 Census (158-neighbourhood model).
+# Data saved locally as data/nbhd_2021_census_profile_full_158model.xlsx
+profiles_raw <- read_excel("data/nbhd_2021_census_profile_full_158model.xlsx", sheet = 1)
+label_col <- names(profiles_raw)[1]  # "Neighbourhood Name" (header label is confusing)
+
+rows_to_keep <- c(
+  "Neighbourhood Number",
+  "Total - Age groups of the population - 25% sample data",  # total population
+  "Median total income of household in 2020 ($)"             # household median income
+)
+
+census_data <- profiles_raw %>%
+  filter(.data[[label_col]] %in% rows_to_keep) %>%
+  pivot_longer(cols = -all_of(label_col), names_to = "neighbourhood_name", values_to = "value") %>%
+  pivot_wider(names_from = all_of(label_col), values_from = value) %>%
+  rename(
+    neighbourhood_id = `Neighbourhood Number`,
+    population        = `Total - Age groups of the population - 25% sample data`,
+    median_income     = `Median total income of household in 2020 ($)`
+  ) %>%
+  mutate(
+    neighbourhood_id = str_pad(neighbourhood_id, width = 3, pad = "0"),  # "1" -> "001" to match HOOD_158
+    population    = as.numeric(gsub(",", "", population)),
+    median_income = as.numeric(gsub(",", "", median_income))
+  )
+
+nrow(census_data)                        # should be 158
+sum(is.na(census_data$median_income))    # some small neighbourhoods get blocked with an x by StatCan for privacy
+sum(census_data$population)              # Quick check against Toronto's 2021 census total (supposed to be 2.79M)
+head(census_data)
+```
+
+---
+
+# 2. Point pattern stage
+
+Convert the raw collision coordinates into an `sf` points object, then into a
+`spatstat` point pattern (`ppp`) so we can use point-pattern tools (density
+smoothing, nearest-neighbour statistics) the same way the course's bear and
+snow-death activities did.
+
+```{r}
+collisions_sf <- st_as_sf(
+  collisions_raw,
+  coords = c("longitude", "latitude"),
+  crs = 4326
+)
+
+# Match CRS to the neighbourhood polygons
+collisions_sf <- st_transform(collisions_sf, st_crs(neighbourhoods))
+```
+
+```{r}
+# spatstat needs a study area and plain x/y coordinates, not sf geometry
+study_window <- as.owin(st_union(neighbourhoods))
+
+coords <- st_coordinates(collisions_sf)
+
+collisions_ppp <- ppp(
+  x = coords[, 1],
+  y = coords[, 2],
+  window = study_window,
+  marks = factor(collisions_sf$party_type)
+)
+
+collisions_ppp
+```
+
+## 2.1 Raw point maps by party type
+
+```{r}
+# chars = "." (a small dot) instead of the default circle, at 700k points,
+# normal symbols completely overlap into a solid silhouette, which
+# hides the thing this plot is supposed to show
+plot(split(collisions_ppp), main = "Collision locations by party type",
+     chars = ".", cex = 1.2)
+```
+
+## 2.2 Kernel density by party type
+
+This is the step that most directly answers "where are collisions
+concentrated" before any aggregation to a neighborhood, the same kernel-density approach used
+in the bear-tracking lab.
+
+```{r}
+# Adjusted the sigma by eye: tried 250, 500, 1000 and see which best shows/represents hotspots without either
+# looking like isolated points (too small) or one undifferentiated blob (too large)
+kd <- density(split(collisions_ppp), sigma = 500)
+plot(kd, main = "Kernel density of collisions by party type")
+```
+
+## 2.3 Are collisions clustered? (nearest-neighbour test)
+
+A quick, test of "is this random or clustered" for each
+party type, using the average nearest-neighbour distance compared to what
+you'd expect under complete spatial randomness (CSR).
+
+```{r}
+collision_types <- levels(marks(collisions_ppp))
+
+nn_summary <- lapply(collision_types, function(type) {
+  sub_ppp <- unmark(collisions_ppp[marks(collisions_ppp) == type])
+  obs_nn  <- mean(nndist(sub_ppp))
+  # Expected nearest-neighbour distance under CSR for this intensity/window
+  exp_nn  <- 0.5 / sqrt(sub_ppp$n / area(Window(sub_ppp)))
+  data.frame(
+    party_type       = type,
+    n_points         = sub_ppp$n,
+    observed_mean_nn = round(obs_nn, 6),
+    expected_mean_nn_CSR = round(exp_nn, 6),
+    ratio            = round(obs_nn / exp_nn, 3)
+  )
+}) %>% bind_rows()
+
+nn_summary
+```
+
+A ratio well below 1 suggests clustering; well above 1 suggests dispersion;
+close to 1 suggests a pattern indistinguishable from random at this scale.
+A full `envelope()` test (Monte Carlo K-function) is more rigorous but far
+more computationally expensive at this scale — see the optional block below.
+
+```{r envelope-optional, eval=FALSE}
+# Optional, more rigorous version using Monte Carlo simulation envelopes.
+# eval=FALSE by default -- this chunk is NOT required for the analysis; the
+# nearest-neighbour ratio test in 2.3 already gives a fast, valid clustering
+# measure for all four party types. Only turn eval=TRUE on if your assignment
+# specifically requires a K-function/envelope test.
+#
+# Two performance traps, both already handled below:
+# 1. Running envelope() on the full Motor Vehicle group (~668k points) is NOT
+#    just slow, it's computationally infeasible: pairwise distances scale as
+#    n^2 (~4.5x10^11 pairs), which blows past any realistic memory/time
+#    budget regardless of mem.maxVSize() or similar tweaks -- subsample first.
+# 2. envelope() simulates a random comparison pattern inside the study window
+#    for each of its 99 iterations, and testing point-in-polygon against
+#    Toronto's real (highly detailed) boundary is what actually makes even
+#    the smaller groups slow -- not the K-function math itself. Converting
+#    the window to a pixel mask turns each containment test into an instant
+#    grid lookup instead. We rebuild each ppp via ppp() (rather than
+#    reassigning Window<- on an existing one) so spatstat safely drops any
+#    point that falls just outside the mask's pixel resolution right at the
+#    coastline, with a warning, instead of risking an error.
+set.seed(1)
+fast_window <- as.mask(Window(collisions_ppp), eps = 50)  # 50m pixels
+
+mv_ppp_full <- unmark(collisions_ppp[marks(collisions_ppp) == "Motor Vehicle"])
+mv_ppp_full <- ppp(mv_ppp_full$x, mv_ppp_full$y, window = fast_window)
+mv_sample <- mv_ppp_full[sample(mv_ppp_full$n, 3000)]
+env_mv <- envelope(mv_sample, fun = Kest, nsim = 99)
+plot(env_mv, main = "K-function envelope: Motor Vehicle collisions (n=3,000 subsample)")
+
+# Smaller groups (Pedestrian/Cyclist/Motorcycle) are small enough to run in full
+ped_ppp <- unmark(collisions_ppp[marks(collisions_ppp) == "Pedestrian"])
+ped_ppp <- ppp(ped_ppp$x, ped_ppp$y, window = fast_window)
+env_ped <- envelope(ped_ppp, fun = Kest, nsim = 99)
+plot(env_ped, main = "K-function envelope: Pedestrian collisions")
+
+# Still too slow even after the mask conversion? Cut nsim down to 39 --
+# still a valid two-sided 5% Monte Carlo envelope test, just a coarser one.
+```
+
+---
+
+# 3. Area data stage: aggregate to neighbourhoods
+
+```{r aggregate-to-neighbourhoods}
+# Join directly on the neighbourhood ID rather than a spatial st_join: the
+# collisions data already carries HOOD_158, and we confirmed its codes match
+# the boundary file's neighbourhood_id exactly (both zero-padded "001".."158"),
+# so a spatial join would just reproduce that assignment with extra steps and
+# some risk of edge-case mismatches right at polygon boundaries.
+collision_counts <- collisions_raw %>%
+  filter(HOOD_158 != "NSA") %>%   # drop the small number of collisions with no neighbourhood assigned
+  rename(neighbourhood_id = HOOD_158) %>%
+  count(neighbourhood_id, party_type) %>%
+  pivot_wider(names_from = party_type, values_from = n, values_fill = 0) %>%
+  mutate(total_collisions = `Motor Vehicle` + Cyclist + Pedestrian + Motorcycle)
+
+# Join counts + census covariates onto the neighbourhood polygons
+neighbourhood_data <- neighbourhoods %>%
+  left_join(collision_counts, by = "neighbourhood_id") %>%
+  left_join(census_data, by = "neighbourhood_id") %>%
+  mutate(
+    across(c(`Motor Vehicle`, Cyclist, Pedestrian, Motorcycle, total_collisions),
+           ~ replace_na(.x, 0)),
+    area_km2 = as.numeric(st_area(geometry)) / 1e6,
+    pop_density = population / area_km2,
+    collision_rate_per_1000 = (total_collisions / population) * 1000
+  )
+
+# Early warning, not a silent crash later: moran.test() in Section 4 errors
+# outright on any NA in collision_rate_per_1000, which happens if a
+# neighbourhood has population 0 or missing (division by zero/NA). Check now.
+cat("Neighbourhoods with zero/missing population:",
+    sum(neighbourhood_data$population == 0 | is.na(neighbourhood_data$population)), "\n")
+cat("Non-finite collision rates (would break Section 4 if > 0):",
+    sum(!is.finite(neighbourhood_data$collision_rate_per_1000)), "\n")
+
+head(st_drop_geometry(neighbourhood_data))
+```
+
+## 3.1 Choropleth: total collision rate
+
+```{r choropleth-rate, fig.width=7, fig.height=6}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = collision_rate_per_1000), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "inferno", name = "Collisions\nper 1,000\nresidents") +
+  theme_minimal() +
+  labs(title = "Traffic collision rate by neighbourhood",
+       subtitle = "Toronto Police collision data / 2021 Census population")
+```
+
+## 3.2 Choropleth: by party type
+
+```{r}
+neighbourhood_long <- neighbourhood_data %>%
+  select(neighbourhood_id, `Motor Vehicle`, Cyclist, Pedestrian, Motorcycle, geometry) %>%
+  pivot_longer(cols = c(`Motor Vehicle`, Cyclist, Pedestrian, Motorcycle),
+               names_to = "party_type", values_to = "count")
+
+party_types <- c("Motor Vehicle", "Cyclist", "Pedestrian", "Motorcycle")
+
+for (pt in party_types) {
+  p <- ggplot(filter(neighbourhood_long, party_type == pt)) +
+    geom_sf(aes(fill = count), color = "white", linewidth = 0.1) +
+    scale_fill_viridis_c(option = "inferno", name = "Count", trans = "sqrt") +
+    theme_minimal() +
+    labs(title = paste("Collision counts by neighbourhood —", pt))
+  print(p)  # required inside a loop -- ggplot objects don't auto-print like they do at top level
+}
+```
+
+## 3.3 Choropleth: income and population density (the covariates)
+
+```{r choropleth-covariates, fig.width=10, fig.height=5}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = median_income), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "viridis", name = "Median\nincome") +
+  theme_minimal() +
+  labs(title = "Median household income by neighbourhood")
+
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = pop_density), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "viridis", name = "Pop. density\n(per km²)") +
+  theme_minimal() +
+  labs(title = "Population density by neighbourhood")
+```
+
+---
+
+# 4. Spatial autocorrelation: Moran's I and LISA
+
+This answers "is the collision-rate pattern across neighbourhoods
+significantly non-random?" — the same test as the opioid paper's Figure 7/8.
+
+```{r spatial-weights}
+# Queen contiguity neighbours (shares an edge or corner)
+nb <- poly2nb(neighbourhood_data, queen = TRUE)
+lw <- nb2listw(nb, style = "W", zero.policy = TRUE)
+```
+
+## 4.1 Global Moran's I
+
+```{r morans-i}
+moran_test <- moran.test(
+  neighbourhood_data$collision_rate_per_1000,
+  lw,
+  zero.policy = TRUE
+)
+moran_test
+```
+
+```{r morans-scatterplot, fig.width=6, fig.height=5}
+moran.plot(
+  neighbourhood_data$collision_rate_per_1000,
+  lw,
+  zero.policy = TRUE,
+  xlab = "Collision rate per 1,000",
+  ylab = "Spatial lag of collision rate"
+)
+```
+
+## 4.2 Local Moran's I (LISA) — hot spots and cold spots
+
+```{r lisa}
+local_moran <- localmoran(
+  neighbourhood_data$collision_rate_per_1000,
+  lw,
+  zero.policy = TRUE
+)
+
+neighbourhood_data$lisa_I <- local_moran[, "Ii"]
+neighbourhood_data$lisa_p <- local_moran[, "Pr(z != E(Ii))"]
+
+# Classic HH / LL / HL / LH classification
+mean_rate <- mean(neighbourhood_data$collision_rate_per_1000, na.rm = TRUE)
+spatial_lag <- lag.listw(lw, neighbourhood_data$collision_rate_per_1000, zero.policy = TRUE)
+
+neighbourhood_data$lisa_cluster <- case_when(
+  neighbourhood_data$lisa_p > 0.05 ~ "Not significant",
+  neighbourhood_data$collision_rate_per_1000 >= mean_rate & spatial_lag >= mean_rate ~ "High-High",
+  neighbourhood_data$collision_rate_per_1000 < mean_rate  & spatial_lag < mean_rate  ~ "Low-Low",
+  neighbourhood_data$collision_rate_per_1000 >= mean_rate & spatial_lag < mean_rate  ~ "High-Low",
+  TRUE ~ "Low-High"
+)
+
+table(neighbourhood_data$lisa_cluster)
+```
+
+```{r lisa-map, fig.width=7, fig.height=6}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = lisa_cluster), color = "white", linewidth = 0.1) +
+  scale_fill_manual(values = c(
+    "High-High"       = "red",
+    "Low-Low"         = "blue",
+    "High-Low"        = "pink",
+    "Low-High"        = "lightblue",
+    "Not significant"  = "grey90"
+  ), name = "LISA cluster") +
+  theme_minimal() +
+  labs(title = "Local indicators of spatial association (LISA)",
+       subtitle = "Collision rate per 1,000 residents")
+```
+
+---
+
+# 5. Regression: collision rate vs. income and population density
+
+```{r regression}
+model_data <- st_drop_geometry(neighbourhood_data)
+
+collision_model <- lm(
+  collision_rate_per_1000 ~ median_income + pop_density,
+  data = model_data
+)
+
+summary(collision_model)
+```
+
+## 5.1 Scatterplots with fitted line
+
+```{r regression-plots, fig.width=10, fig.height=4.5}
+p1 <- ggplot(model_data, aes(x = median_income, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = TRUE) +
+  theme_minimal() +
+  labs(title = "Collision rate vs. income",
+       x = "Median household income", y = "Collisions per 1,000 residents")
+
+p2 <- ggplot(model_data, aes(x = pop_density, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = TRUE) +
+  theme_minimal() +
+  labs(title = "Collision rate vs. population density",
+       x = "Population density (per km²)", y = "Collisions per 1,000 residents")
+
+# Side by side (requires patchwork; falls back to printing separately if not installed)
+if (requireNamespace("patchwork", quietly = TRUE)) {
+  library(patchwork)
+  p1 + p2
+} else {
+  p1
+  p2
+}
+```
+
+## 5.2 (Optional) Separate models per party type
+
+Since your research question explicitly categorizes by party involved, you may
+want four separate regressions (one per party type) instead of (or alongside)
+the pooled one:
+
+```{r regression-by-type}
+model_mv    <- lm(`Motor Vehicle` ~ median_income + pop_density, data = model_data)
+model_cyc   <- lm(Cyclist         ~ median_income + pop_density, data = model_data)
+model_ped   <- lm(Pedestrian      ~ median_income + pop_density, data = model_data)
+model_moto  <- lm(Motorcycle      ~ median_income + pop_density, data = model_data)
+
+summary(model_mv)
+summary(model_cyc)
+summary(model_ped)
+summary(model_moto)
+```
+
+---
+
+# 6. Next steps / things to decide with your group (if this grows into one)
+
+- **Boundary resolution:** neighbourhood (~140 areas) vs. census tract
+  (~600+) vs. dissemination area (finest, but population counts get noisy) —
+  finer resolution gives more spatial detail but noisier rates.
+- **Rate denominator:** collisions per capita vs. per road-km vs. per
+  intersection — per-capita is simplest but can be misleading in
+  low-population/high-traffic commercial areas (e.g., downtown core).
+- **Confounding:** the sample analyses you've looked at (opioids/income) kept
+  it to a simple bivariate regression; if you want the stronger
+  "controlling for X" framing we discussed for your actual group project,
+  add a confound here — e.g., road network density or arterial road length
+  per neighbourhood — as a third regressor.
+- **Temporal split:** the `party_type` marks could be extended to a
+  day/night or weekday/weekend split, the same way the bear-tracking
+  activity split Day Time / Night Time kernel densities.
+
+---
+
+# Data sources used
+
+| Data | Source | Loaded in |
+|---|---|---|
+| Collision points (lat/long, party type) | Toronto Police Service — "Traffic Collisions" open data CSV | Section 1.1 |
+| Neighbourhood boundaries (158-area) | City of Toronto — "Neighbourhood 2022" (ArcGIS REST, cached locally) | Section 1.2 |
+| Income, population | City of Toronto — Neighbourhood Profiles, 2021 Census (158-neighbourhood model) | Section 1.3 |
