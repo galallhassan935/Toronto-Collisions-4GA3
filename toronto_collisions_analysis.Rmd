@@ -3,6 +3,8 @@ title: "Traffic Collisions, Socioeconomic Characteristics, and Spatial Pattern i
 author: "Galal Hassan"
 date: "`r Sys.Date()`"
 output:
+  pdf_document:
+    toc: true
   html_document:
     toc: true
     toc_float: true
@@ -12,6 +14,11 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
 ```
+
+```{r}
+rm(list = ls())
+```
+
 
 ```{r}
 
@@ -51,7 +58,17 @@ nrow(collisions_raw)
 table(collisions_raw$party_type)
 head(collisions_raw)
 ```
+````{r data-checks}
+study_years <- range(collisions_raw$OCC_YEAR, na.rm = TRUE)
+n_years <- diff(study_years) + 1
+cat("Collision years:", study_years[1], "to", study_years[2], "\n")
+print(table(collisions_raw$OCC_YEAR))
 
+n_locations <- nrow(distinct(collisions_raw, longitude, latitude))
+cat("Collisions:", nrow(collisions_raw),
+    "| distinct coordinate pairs:", n_locations,
+    "| collisions per coordinate pair:", round(nrow(collisions_raw) / n_locations, 1), "\n")
+````
 ## 1.2 Neighbourhood boundaries (polygon data)
 
 **Source:** City of Toronto "Neighbourhood 2022" boundaries (the 158-area
@@ -122,10 +139,34 @@ census_data <- profiles_raw %>%
     population    = as.numeric(gsub(",", "", population)),
     median_income = as.numeric(gsub(",", "", median_income))
   )
+# "65 years and over" can appear in more than one age block, so find the first one
+# that comes after the 25% sample total row, and trim any indentation in the labels.
+labels_trim <- str_trim(profiles_raw[[label_col]])
+i_total <- which(labels_trim == "Total - Age groups of the population - 25% sample data")[1]
+i_65    <- i_total + which(labels_trim[(i_total + 1):length(labels_trim)] == "65 years and over")[1]
+
+labels_trim[i_65]   # should print "65 years and over"
+i_65 - i_total      # how many rows below the total it was found (just a sanity check)
+```
+
+
+```{r}
+age65 <- profiles_raw[i_65, ] %>%
+  mutate(across(-all_of(label_col), as.character)) %>%
+  pivot_longer(cols = -all_of(label_col), names_to = "neighbourhood_name", values_to = "pop_65plus") %>%
+  select(neighbourhood_name, pop_65plus) %>%
+  mutate(pop_65plus = as.numeric(gsub(",", "", pop_65plus)))
+
+census_data <- census_data %>%
+  left_join(age65, by = "neighbourhood_name") %>%
+  mutate(pct_65plus = pop_65plus / population * 100)
+
 
 nrow(census_data)                        # should be 158
 sum(is.na(census_data$median_income))    # some small neighbourhoods get blocked with an x by StatCan for privacy
+sum(is.na(census_data$pct_65plus))       # should be 0 or very few
 sum(census_data$population)              # Quick check against Toronto's 2021 census total (supposed to be 2.79M)
+summary(census_data$pct_65plus)          # should sit between 0 and 100, typically around 10 to 25
 head(census_data)
 ```
 
@@ -279,7 +320,7 @@ collision_counts <- collisions_raw %>%
 # Join counts + census covariates onto the neighbourhood polygons
 neighbourhood_data <- neighbourhoods %>%
   left_join(collision_counts, by = "neighbourhood_id") %>%
-  left_join(census_data, by = "neighbourhood_id") %>%
+   left_join(select(census_data, -neighbourhood_name), by = "neighbourhood_id") %>%
   mutate(
     across(c(`Motor Vehicle`, Cyclist, Pedestrian, Motorcycle, total_collisions),
            ~ replace_na(.x, 0)),
@@ -333,6 +374,13 @@ for (pt in party_types) {
 ## 3.3 Choropleth: income and population density (the covariates)
 
 ```{r choropleth-covariates, fig.width=10, fig.height=5}
+# Make sure the age columns are on neighbourhood_data
+if (!"pct_65plus" %in% names(neighbourhood_data)) {
+  neighbourhood_data <- neighbourhood_data %>%
+    left_join(select(census_data, neighbourhood_id, pop_65plus, pct_65plus),
+              by = "neighbourhood_id")
+}
+
 ggplot(neighbourhood_data) +
   geom_sf(aes(fill = median_income), color = "white", linewidth = 0.1) +
   scale_fill_viridis_c(option = "viridis", name = "Median\nincome") +
@@ -344,6 +392,12 @@ ggplot(neighbourhood_data) +
   scale_fill_viridis_c(option = "viridis", name = "Pop. density\n(per km²)") +
   theme_minimal() +
   labs(title = "Population density by neighbourhood")
+
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = pct_65plus), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "viridis", name = "% aged 65+") +
+  theme_minimal() +
+  labs(title = "Share of residents aged 65 or more by neighbourhood")
 ```
 
 ---
@@ -378,6 +432,16 @@ moran.plot(
   xlab = "Collision rate per 1,000",
   ylab = "Spatial lag of collision rate"
 )
+```
+```{r}
+set.seed(4326)
+moran_mc <- moran.mc(neighbourhood_data$collision_rate_per_1000, lw,
+                     nsim = 999, zero.policy = TRUE)
+moran_mc
+
+hist(moran_mc$res, breaks = 30, col = "grey85", border = "white",
+     main = "", xlab = "Moran's I under random reshuffling")
+abline(v = moran_mc$statistic, lwd = 2, col = "red")
 ```
 
 ## 4.2 Local Moran's I (LISA) — hot spots and cold spots
@@ -421,6 +485,22 @@ ggplot(neighbourhood_data) +
   labs(title = "Local indicators of spatial association (LISA)",
        subtitle = "Collision rate per 1,000 residents")
 ```
+```{r}
+lisa_adj_p <- p.adjust(neighbourhood_data$lisa_p, method = "fdr")
+cat("Significant at 0.05 before adjustment:", sum(neighbourhood_data$lisa_p <= 0.05), "\n")
+cat("Significant at 0.05 after FDR adjustment:", sum(lisa_adj_p <= 0.05), "\n")
+
+neighbourhood_data %>%
+  st_drop_geometry() %>%
+  filter(lisa_cluster != "Not significant") %>%
+  arrange(lisa_cluster, desc(collision_rate_per_1000)) %>%
+  transmute(Neighbourhood = neighbourhood_name,
+            Cluster = lisa_cluster,
+            `Rate per 1,000` = collision_rate_per_1000,
+            `Median income ($)` = median_income) %>%
+  knitr::kable(digits = 0, format.args = list(big.mark = ","),
+               caption = "Neighbourhoods in significant LISA clusters.")
+```
 
 ---
 
@@ -429,84 +509,226 @@ ggplot(neighbourhood_data) +
 ```{r regression}
 model_data <- st_drop_geometry(neighbourhood_data)
 
-collision_model <- lm(
-  collision_rate_per_1000 ~ median_income + pop_density,
-  data = model_data
-)
+# Make sure the age columns are on model_data
+if (!"pct_65plus" %in% names(model_data)) {
+  model_data <- model_data %>%
+    left_join(select(census_data, neighbourhood_id, pop_65plus, pct_65plus),
+              by = "neighbourhood_id")
+}
+
+model_cc <- model_data %>%
+  filter(!is.na(collision_rate_per_1000), !is.na(median_income),
+         !is.na(pop_density), !is.na(pct_65plus)) %>%
+  mutate(
+    income_10k = median_income / 10000,   # coefficient = change per $10,000
+    density_1k = pop_density / 1000,      # coefficient = change per 1,000 people per sq. km
+    rate_mv    = `Motor Vehicle` / population * 1000,
+    rate_cyc   = Cyclist / population * 1000,
+    rate_ped   = Pedestrian / population * 1000,
+    rate_moto  = Motorcycle / population * 1000
+  )
+
+# The residual map and the spatial models need the same rows, in the same order
+stopifnot(nrow(model_cc) == nrow(neighbourhood_data))
+
+m_income  <- lm(collision_rate_per_1000 ~ income_10k, data = model_cc)
+m_density <- lm(collision_rate_per_1000 ~ density_1k, data = model_cc)
+m_age     <- lm(collision_rate_per_1000 ~ pct_65plus, data = model_cc)
+
+collision_model_base <- lm(collision_rate_per_1000 ~ income_10k + density_1k, data = model_cc)
+collision_model      <- lm(collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
+                           data = model_cc)
 
 summary(collision_model)
+round(cor(model_cc[, c("median_income", "pop_density", "pct_65plus")]), 2)
+car::vif(collision_model)
+AIC(collision_model_base, collision_model)
+```
+```{r}
+tbl_type <- if (knitr::is_latex_output()) "latex" else "html"
+
+stargazer::stargazer(
+  m_income, m_density, m_age, collision_model,
+  type = tbl_type, header = FALSE, no.space = TRUE, digits = 3,
+  title = "Collisions per 1,000 residents regressed on neighbourhood characteristics.",
+  label = "tab:regression",
+  dep.var.labels = "Collisions per 1,000 residents",
+  covariate.labels = c("Median income ($10,000)",
+                       "Population density (1,000 per sq. km)",
+                       "Residents aged 65+ (%)"),
+  omit.stat = c("f", "ser")
+)
 ```
 
 ## 5.1 Scatterplots with fitted line
 
-```{r regression-plots, fig.width=10, fig.height=4.5}
-p1 <- ggplot(model_data, aes(x = median_income, y = collision_rate_per_1000)) +
+```{r regression-plots, fig.width=14, fig.height=4.5}
+p1 <- ggplot(model_cc, aes(x = median_income, y = collision_rate_per_1000)) +
   geom_point(alpha = 0.6) +
   geom_smooth(method = "lm", se = TRUE) +
   theme_minimal() +
-  labs(title = "Collision rate vs. income",
-       x = "Median household income", y = "Collisions per 1,000 residents")
+  labs(title = "(a) Income",
+       x = "Median household income ($)", y = "Collisions per 1,000 residents")
 
-p2 <- ggplot(model_data, aes(x = pop_density, y = collision_rate_per_1000)) +
+p2 <- ggplot(model_cc, aes(x = pop_density, y = collision_rate_per_1000)) +
   geom_point(alpha = 0.6) +
   geom_smooth(method = "lm", se = TRUE) +
   theme_minimal() +
-  labs(title = "Collision rate vs. population density",
-       x = "Population density (per km²)", y = "Collisions per 1,000 residents")
+  labs(title = "(b) Population density",
+       x = "Population density (per sq. km)", y = "Collisions per 1,000 residents")
 
-# Side by side (requires patchwork; falls back to printing separately if not installed)
-if (requireNamespace("patchwork", quietly = TRUE)) {
-  library(patchwork)
-  p1 + p2
-} else {
-  p1
-  p2
-}
+p3 <- ggplot(model_cc, aes(x = pct_65plus, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = TRUE) +
+  theme_minimal() +
+  labs(title = "(c) Residents aged 65 or more",
+       x = "Residents aged 65 or more (%)", y = "Collisions per 1,000 residents")
+
+patchwork::wrap_plots(p1, p2, p3, ncol = 3)
+```
+## 5.2 Regression Diagnostics
+```{r}
+par(mfrow = c(2, 2))
+plot(collision_model)
+par(mfrow = c(1, 1))
+
+lmtest::bptest(collision_model)        # Breusch-Pagan test for constant variance
+shapiro.test(resid(collision_model))   # normality of the residuals
 ```
 
-## 5.2 (Optional) Separate models per party type
+```{r}
+neighbourhood_data$resid_lm <- resid(collision_model)
 
-Since your research question explicitly categorizes by party involved, you may
-want four separate regressions (one per party type) instead of (or alongside)
-the pooled one:
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = resid_lm), color = "white", linewidth = 0.1) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red",
+                       midpoint = 0, name = "Residual\n(per 1,000)") +
+  theme_void()
+```
+```{r}
+lm.morantest(collision_model, lw, zero.policy = TRUE)
+```
+## 5.3 Spatial error model and robustness
+```{r}
+sem <- spatialreg::errorsarlm(
+  collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
+  data = model_cc, listw = lw, zero.policy = TRUE
+)
+slm <- spatialreg::lagsarlm(
+  collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
+  data = model_cc, listw = lw, zero.policy = TRUE
+)
+summary(sem)
+
+res_ols <- lm.morantest(collision_model, lw, zero.policy = TRUE)
+res_sem <- moran.test(residuals(sem), lw, zero.policy = TRUE)
+res_slm <- moran.test(residuals(slm), lw, zero.policy = TRUE)
+```
+```{r}
+model_compare <- data.frame(
+  Model = c("OLS", "Spatial error", "Spatial lag"),
+  AIC = round(c(AIC(collision_model), AIC(sem), AIC(slm)), 1),
+  `Moran's I of residuals` = round(unname(c(res_ols$estimate[1], res_sem$estimate[1],
+                                           res_slm$estimate[1])), 3),
+  `p-value` = round(c(res_ols$p.value, res_sem$p.value, res_slm$p.value), 3),
+  check.names = FALSE
+)
+knitr::kable(model_compare, caption = "OLS, spatial error and spatial lag models compared.")
+```
+```{r}
+sem_coef <- as.data.frame(summary(sem)$Coef)
+sem_coef <- cbind(Term = rownames(sem_coef), sem_coef)
+knitr::kable(sem_coef, digits = 3, row.names = FALSE,
+             caption = paste0("Spatial error model coefficients (lambda = ",
+                              round(sem$lambda, 3), ")."))
+```
+```{r}
+# Log scale, because the rate, income and density are all right-skewed
+model_log <- lm(log(collision_rate_per_1000) ~ log(median_income) + log(pop_density) + pct_65plus,
+                data = model_cc)
+summary(model_log)
+lm.morantest(model_log, lw, zero.policy = TRUE)
+```
+
+## 5.4 Separate models per party type
+
+Collisions involving different road users may respond to different neighbourhood conditions, so the model is refitted for each party type using rates per 1,000 residents.
 
 ```{r regression-by-type}
-model_mv    <- lm(`Motor Vehicle` ~ median_income + pop_density, data = model_data)
-model_cyc   <- lm(Cyclist         ~ median_income + pop_density, data = model_data)
-model_ped   <- lm(Pedestrian      ~ median_income + pop_density, data = model_data)
-model_moto  <- lm(Motorcycle      ~ median_income + pop_density, data = model_data)
+model_mv   <- lm(rate_mv   ~ income_10k + density_1k + pct_65plus, data = model_cc)
+model_cyc  <- lm(rate_cyc  ~ income_10k + density_1k + pct_65plus, data = model_cc)
+model_ped  <- lm(rate_ped  ~ income_10k + density_1k + pct_65plus, data = model_cc)
+model_moto <- lm(rate_moto ~ income_10k + density_1k + pct_65plus, data = model_cc)
 
-summary(model_mv)
-summary(model_cyc)
-summary(model_ped)
-summary(model_moto)
+tbl_type <- if (knitr::is_latex_output()) "latex" else "html"
+
+stargazer::stargazer(
+  model_mv, model_cyc, model_ped, model_moto,
+  type = tbl_type, header = FALSE, no.space = TRUE, digits = 3,
+  title = "Collision rate per 1,000 residents by party type.",
+  label = "tab:by-type",
+  column.labels = c("Motor vehicle", "Cyclist", "Pedestrian", "Motorcycle"),
+  dep.var.labels.include = FALSE,
+  covariate.labels = c("Median income ($10,000)",
+                       "Population density (1,000 per sq. km)",
+                       "Residents aged 65+ (%)"),
+  omit.stat = c("f", "ser")
+)
+```
+```{r}
+sm <- summary(collision_model)
+
+key <- list(
+  n_collisions  = nrow(collisions_raw),
+  years         = study_years,
+  n_years       = n_years,
+  n_hoods       = nrow(neighbourhood_data),
+  n_rejected    = attr(collisions_ppp, "rejects")$n,   # points outside the study window
+  moran_I       = unname(moran_test$estimate["Moran I statistic"]),
+  moran_z       = unname(moran_test$statistic),
+  moran_p       = moran_test$p.value,
+  moran_mc_p    = moran_mc$p.value,
+  n_HH          = sum(neighbourhood_data$lisa_cluster == "High-High"),
+  n_LL          = sum(neighbourhood_data$lisa_cluster == "Low-Low"),
+  n_HL          = sum(neighbourhood_data$lisa_cluster == "High-Low"),
+  n_LH          = sum(neighbourhood_data$lisa_cluster == "Low-High"),
+  r2            = sm$r.squared,
+  adj_r2        = sm$adj.r.squared,
+  coefs         = sm$coefficients,
+  resid_moran_I = unname(res_ols$estimate[1]),
+  resid_moran_p = res_ols$p.value,
+  lambda        = sem$lambda
+)
+str(key)
 ```
 
 ---
 
-# 6. Next steps / things to decide with your group (if this grows into one)
 
-- **Boundary resolution:** neighbourhood (~140 areas) vs. census tract
-  (~600+) vs. dissemination area (finest, but population counts get noisy) —
-  finer resolution gives more spatial detail but noisier rates.
-- **Rate denominator:** collisions per capita vs. per road-km vs. per
-  intersection — per-capita is simplest but can be misleading in
-  low-population/high-traffic commercial areas (e.g., downtown core).
-- **Confounding:** the sample analyses you've looked at (opioids/income) kept
-  it to a simple bivariate regression; if you want the stronger
-  "controlling for X" framing we discussed for your actual group project,
-  add a confound here — e.g., road network density or arterial road length
-  per neighbourhood — as a third regressor.
-- **Temporal split:** the `party_type` marks could be extended to a
-  day/night or weekday/weekend split, the same way the bear-tracking
-  activity split Day Time / Night Time kernel densities.
+Moran's I was `` `r round(key$moran_I, 3)` `` (p = `` `r round(key$moran_p, 3)` ``), and the model explained `` `r round(100 * key$adj_r2, 1)` `` percent of the variance.
+
+To cite a figure or table in the PDF, give the chunk a name (all the ones above have one) and write `Figure \ref{fig:lisa-map}` or `Table \ref{tab:regression}` in the text.
 
 ---
 
-# Data sources used
 
-| Data | Source | Loaded in |
-|---|---|---|
-| Collision points (lat/long, party type) | Toronto Police Service — "Traffic Collisions" open data CSV | Section 1.1 |
-| Neighbourhood boundaries (158-area) | City of Toronto — "Neighbourhood 2022" (ArcGIS REST, cached locally) | Section 1.2 |
-| Income, population | City of Toronto — Neighbourhood Profiles, 2021 Census (158-neighbourhood model) | Section 1.3 |
+````
+# Analysis
+
+[Walk through the figures in order, the way the opioid paper does. For each one say what it shows and what you conclude.
+Point patterns: where the kernel density peaks (the downtown core) and what the nearest-neighbour ratios say, with the coincident points caveat from Step 11.
+Rate map and Moran's I: report Moran's I, its z and p-value, and the permutation p-value. Our current global result is weak (I = 0.056, p = 0.086), so say that plainly.
+LISA: name the High-High and Low-High neighbourhoods from the table and say how many survive the FDR adjustment.
+Regression: coefficients with units from the table, adjusted R squared, the residual Moran's I, and whether the spatial error model changes the conclusions.
+By party type: which covariates differ across the four columns.]
+
+# Discussion and limitations
+
+[Cover the points that apply to our results, each in its own short paragraph.
+Weak fit: our two-variable run gave an R squared of 0.04 (adjusted 0.02), so the covariates explain little of the variation. Report the three-variable figures.
+Denominator: the rate divides by residents, but collisions involve everyone driving through. Neighbourhoods with highways, industrial land or few residents (see the top-rates table) get inflated rates.
+Time: collisions run over several years and the census is from 2021, so the rate is cumulative and the covariates are a snapshot.
+Location: coordinates in the collision data are approximate (see the coordinate pair count from Step 5), and some points fell outside the study window (key$n_rejected).
+Scale: results depend on the 158-neighbourhood boundaries (modifiable areal unit problem), and neighbourhood averages say nothing about individual drivers or residents (ecological fallacy).
+Multiple testing: LISA p-values before and after adjustment.
+Wording: report associations. Our model does not support causal language.]
