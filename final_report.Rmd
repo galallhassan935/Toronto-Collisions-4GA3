@@ -1,0 +1,264 @@
+---
+title: "Traffic Collisions, Neighbourhood Characteristics, and Spatial Pattern in Toronto"
+subtitle: "ENVSOCTY 4GA3 - Applied Spatial Statistics"
+author:
+  # Enter your names and student numbers here:
+  - "Galal Hassan (400XXXXXX)"
+  - "Name (400XXXXXX)"
+  - "Name (400XXXXXX)"
+  - "Name (400XXXXXX)"
+date: "`r format(Sys.time(), '%d %B, %Y')`"
+abstract: |
+  [Write the abstract here: the question, the data, the methods and the main finding, in about 100 words.]
+
+  **Keywords:** traffic collisions, spatial analysis, Moran's I, Toronto
+output:
+  pdf_document:
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE,
+                      message = FALSE,
+                      warning = FALSE,
+                      fig.align = 'center',
+                      out.width = "0.8\\linewidth")
+```
+
+```{r run-analysis, include=FALSE, cache=TRUE}
+# This runs toronto_collisions_analysis.Rmd so the report can use its results.
+# The first knit takes about 5 minutes; after that the results are cached.
+options(knitr.duplicate.label = "allow")
+analysis_code <- knitr::purl("toronto_collisions_analysis.Rmd",
+                             output = tempfile(fileext = ".R"),
+                             quiet = TRUE)
+source(analysis_code)
+```
+
+```{r libraries, include=FALSE}
+library(sf)
+library(spatstat)
+library(spdep)
+library(ggplot2)
+library(dplyr)
+```
+
+<!--
+How to write in this file:
+- Replace the text in [square brackets] with your own writing.
+- Put your name next to the section you are writing, and tell the group.
+- The figures and tables are made from the analysis file, so you only need to write the text.
+-->
+
+# Introduction
+
+<!-- Written by: -->
+
+[Introduce the problem: why traffic collisions in Toronto matter, and why it is useful to look at where they happen.]
+
+[State the research question, for example: Are traffic collisions in Toronto spatially clustered, and are collision rates in neighbourhoods related to income, population density and the share of older residents?]
+
+[Say how the rest of the report is organized.]
+
+# Background
+
+<!-- Written by: -->
+
+[Review what other studies have found about collisions and the built environment, income, age, and pedestrians and cyclists. Cite your sources, for example (Anselin 1995).]
+
+# Study Area
+
+<!-- Written by: -->
+
+[Describe Toronto and its 158 neighbourhoods. Refer to Figure 1.]
+
+```{r study-area, fig.cap="The City of Toronto and its 158 neighbourhoods"}
+ggplot(neighbourhoods) +
+  geom_sf(fill = "grey95", color = "grey50") +
+  theme_void()
+```
+
+# Data
+
+<!-- Written by: -->
+
+The collision data cover `r study_years[1]` to `r study_years[2]` and include `r format(nrow(collisions_raw), big.mark = ",")` collisions with usable coordinates.
+
+[Describe the three data sets: the Toronto Police Service collision data, the City of Toronto neighbourhood boundaries, and the 2021 Census neighbourhood profiles (population, median household income, and residents aged 65 or more). Explain how each collision was assigned a party type.]
+
+# Methods
+
+<!-- Written by: -->
+
+[Explain the methods in the order they were used:]
+
+[1. Kernel density and the nearest-neighbour test, to see where collisions happen and if they are clustered.]
+
+[2. Collision rates per 1,000 residents by neighbourhood, mapped as choropleth maps.]
+
+[3. Moran's I and local Moran's I (LISA), to test for spatial autocorrelation and find hot and cold spots.]
+
+[4. Regression of the collision rate on income, population density and the share of residents aged 65 or more, and a spatial error model.]
+
+# Results
+
+<!-- Written by: -->
+
+## Point patterns
+
+[Describe Figure 2: where collisions are concentrated for each party type.]
+
+```{r kernel-density, fig.cap="Kernel density of collisions by party type", out.width="100%"}
+plot(kd, main = "")
+```
+
+[Describe Table 1: the nearest-neighbour ratios. A ratio below 1 means the points are clustered.]
+
+```{r nn-table}
+knitr::kable(nn_summary,
+             col.names = c("Party type", "Collisions", "Observed mean distance",
+                           "Expected mean distance (CSR)", "Ratio"),
+             caption = "Nearest-neighbour test by party type")
+```
+
+## Collision rates
+
+[Describe Figure 3: which neighbourhoods have the highest collision rates.]
+
+```{r rate-map, fig.cap="Traffic collisions per 1,000 residents by neighbourhood"}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = collision_rate_per_1000), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "inferno", name = "Collisions\nper 1,000") +
+  theme_void()
+```
+
+## Neighbourhood characteristics
+
+[Describe Figures 4, 5 and 6: income, population density and residents aged 65 or more.]
+
+```{r income-map, fig.cap="Median household income by neighbourhood (2021 Census)"}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = median_income), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(name = "Median\nincome ($)") +
+  theme_void()
+```
+
+```{r density-map, fig.cap="Population density by neighbourhood (2021 Census)"}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = pop_density), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(name = "People\nper sq. km") +
+  theme_void()
+```
+
+```{r age-map, fig.cap="Share of residents aged 65 or more by neighbourhood (2021 Census)"}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = pct_65plus), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(name = "% aged 65+") +
+  theme_void()
+```
+
+## Spatial autocorrelation
+
+Moran's I for the collision rate is `r round(key$moran_I, 3)` (p = `r round(key$moran_p, 3)`).
+
+[Describe Figure 7, the Moran scatterplot, and say what Moran's I means here.]
+
+```{r moran-plot, fig.cap="Moran scatterplot of the collision rate"}
+moran.plot(neighbourhood_data$collision_rate_per_1000,
+           lw,
+           zero.policy = TRUE,
+           xlab = "Collisions per 1,000 residents",
+           ylab = "Spatial lag of collision rate")
+```
+
+[Describe Figure 8: where the significant hot spots (High-High) and other clusters are.]
+
+```{r lisa-map, fig.cap="Local Moran's I (LISA) clusters of the collision rate"}
+ggplot(neighbourhood_data) +
+  geom_sf(aes(fill = lisa_cluster), color = "white", linewidth = 0.1) +
+  scale_fill_manual(values = c("High-High" = "red",
+                               "Low-Low" = "blue",
+                               "High-Low" = "pink",
+                               "Low-High" = "lightblue",
+                               "Not significant" = "grey90"),
+                    name = "LISA cluster") +
+  theme_void()
+```
+
+## Regression
+
+[Describe Table 2: the coefficients of income, population density and residents aged 65 or more, and the R squared.]
+
+```{r regression-table, results="asis"}
+stargazer::stargazer(m_income, m_density, m_age, collision_model,
+                     type = "latex", header = FALSE,
+                     title = "Collisions per 1,000 residents regressed on neighbourhood characteristics",
+                     dep.var.labels = "Collisions per 1,000 residents",
+                     covariate.labels = c("Median income (10,000 dollars)",
+                                          "Population density (1,000 per sq. km)",
+                                          "Residents aged 65+ (percent)"),
+                     omit.stat = c("f", "ser"))
+```
+
+[Describe Figure 9: the relationship between the collision rate and each variable.]
+
+```{r scatterplots, fig.cap="Collision rate against income, population density and residents aged 65 or more", out.width="100%", fig.width=12, fig.height=4}
+p1 <- ggplot(model_cc, aes(x = median_income, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm") +
+  labs(x = "Median household income ($)", y = "Collisions per 1,000 residents") +
+  theme_minimal()
+
+p2 <- ggplot(model_cc, aes(x = pop_density, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm") +
+  labs(x = "Population density (per sq. km)", y = "Collisions per 1,000 residents") +
+  theme_minimal()
+
+p3 <- ggplot(model_cc, aes(x = pct_65plus, y = collision_rate_per_1000)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm") +
+  labs(x = "Residents aged 65 or more (%)", y = "Collisions per 1,000 residents") +
+  theme_minimal()
+
+patchwork::wrap_plots(p1, p2, p3, ncol = 3)
+```
+
+[Describe Table 3: whether the spatial error model fits better than the regular regression.]
+
+```{r model-table}
+knitr::kable(model_compare,
+             caption = "Regression and spatial models compared")
+```
+
+# Analysis
+
+<!-- Written by: -->
+
+[Go through the figures in order and explain what they mean. Where are collisions concentrated? Is the pattern random or clustered? How are collision rates related to income, density and age? Compare with the studies in the Background.]
+
+# Limitations
+
+<!-- Written by: -->
+
+[Discuss the limitations, for example: rates are per resident but many collisions involve people passing through; the collisions cover several years but the census is from 2021; the results depend on the neighbourhood boundaries.]
+
+# Conclusion
+
+<!-- Written by: -->
+
+[Answer the research question and summarize the main findings.]
+
+# References
+
+<!-- Add each source you cite, in alphabetical order. -->
+
+Anselin, L. 1995. "Local Indicators of Spatial Association - LISA." *Geographical Analysis* 27 (2): 93-115.
+
+City of Toronto. 2023. "Neighbourhood Profiles." City of Toronto Open Data. https://open.toronto.ca/dataset/neighbourhood-profiles/.
+
+City of Toronto. 2022. "Neighbourhoods." City of Toronto Open Data. https://open.toronto.ca/dataset/neighbourhoods/.
+
+Moran, P. A. P. 1950. "Notes on Continuous Stochastic Phenomena." *Biometrika* 37 (1/2): 17-23.
+
+Toronto Police Service. 2026. "Traffic Collisions (Open Data)." https://data.tps.ca/datasets/bc4c72a793014a55a674984ef175a6f3.

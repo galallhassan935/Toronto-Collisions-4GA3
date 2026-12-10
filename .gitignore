@@ -1,5 +1,12 @@
-.Rproj.user
+﻿.Rproj.user
 .Rhistory
 .RData
 .Ruserdata
 data/Traffic_Collisions_Open_Data_*.csv
+
+
+# Final report build files
+final_report_cache/
+final_report_files/
+final_report.tex
+final_report.log
