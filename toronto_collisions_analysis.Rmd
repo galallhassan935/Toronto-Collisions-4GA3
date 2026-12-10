@@ -553,9 +553,9 @@ stargazer::stargazer(
   title = "Collisions per 1,000 residents regressed on neighbourhood characteristics.",
   label = "tab:regression",
   dep.var.labels = "Collisions per 1,000 residents",
-  covariate.labels = c("Median income ($10,000)",
+    covariate.labels = c("Median income (10,000 dollars)",
                        "Population density (1,000 per sq. km)",
-                       "Residents aged 65+ (%)"),
+                       "Residents aged 65+ (percent)"),
   omit.stat = c("f", "ser")
 )
 ```
@@ -654,7 +654,7 @@ lm.morantest(model_log, lw, zero.policy = TRUE)
 
 Collisions involving different road users may respond to different neighbourhood conditions, so the model is refitted for each party type using rates per 1,000 residents.
 
-```{r regression-by-type}
+```{r regression-by-type, results="asis"}
 model_mv   <- lm(rate_mv   ~ income_10k + density_1k + pct_65plus, data = model_cc)
 model_cyc  <- lm(rate_cyc  ~ income_10k + density_1k + pct_65plus, data = model_cc)
 model_ped  <- lm(rate_ped  ~ income_10k + density_1k + pct_65plus, data = model_cc)
@@ -669,9 +669,9 @@ stargazer::stargazer(
   label = "tab:by-type",
   column.labels = c("Motor vehicle", "Cyclist", "Pedestrian", "Motorcycle"),
   dep.var.labels.include = FALSE,
-  covariate.labels = c("Median income ($10,000)",
+    covariate.labels = c("Median income (10,000 dollars)",
                        "Population density (1,000 per sq. km)",
-                       "Residents aged 65+ (%)"),
+                       "Residents aged 65+ (percent)"),
   omit.stat = c("f", "ser")
 )
 ```
