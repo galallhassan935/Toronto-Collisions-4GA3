@@ -12,35 +12,42 @@ abstract: |
   [Write the abstract here: the question, the data, the methods and the main finding, in about 100 words.]
 
   **Keywords:** traffic collisions, spatial analysis, Moran's I, Toronto
-output:
-  pdf_document:
-    number_sections: false
+output: pdf_document
 ---
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = FALSE,
-                      message = FALSE,
-                      warning = FALSE,
-                      fig.align = 'center',
-                      out.width = "0.8\\linewidth")
-```
-
-```{r run-analysis, include=FALSE, cache=TRUE}
-# This runs toronto_collisions_analysis.Rmd so the report can use its results.
-# The first knit takes about 5 minutes; after that the results are cached.
+```{r analysis, include=FALSE, cache=TRUE}
+# Run the analysis file so the report can use its results.
+# The first knit takes about 5 minutes, then the results are cached.
 options(knitr.duplicate.label = "allow")
-analysis_code <- knitr::purl("toronto_collisions_analysis.Rmd",
-                             output = tempfile(fileext = ".R"),
-                             quiet = TRUE)
-source(analysis_code)
+source(knitr::purl("toronto_collisions_analysis.Rmd", output = tempfile(), quiet = TRUE))
 ```
 
-```{r libraries, include=FALSE}
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.align = "center", out.width = "0.8\\linewidth")
+
 library(sf)
 library(spatstat)
 library(spdep)
 library(ggplot2)
 library(dplyr)
+
+# Map one neighbourhood variable
+map_variable <- function(variable, legend) {
+  ggplot(neighbourhood_data) +
+    geom_sf(aes(fill = .data[[variable]]), color = "white", linewidth = 0.1) +
+    scale_fill_viridis_c(name = legend) +
+    theme_void()
+}
+
+# Plot the collision rate against one variable, with a regression line
+plot_against_rate <- function(variable, xlab) {
+  ggplot(model_cc, aes(x = .data[[variable]], y = collision_rate_per_1000)) +
+    geom_point(alpha = 0.6) +
+    geom_smooth(method = "lm") +
+    labs(x = xlab, y = "Collisions per 1,000 residents") +
+    theme_minimal()
+}
 ```
 
 <!--
@@ -126,10 +133,7 @@ knitr::kable(nn_summary,
 [Describe Figure 3: which neighbourhoods have the highest collision rates.]
 
 ```{r rate-map, fig.cap="Traffic collisions per 1,000 residents by neighbourhood"}
-ggplot(neighbourhood_data) +
-  geom_sf(aes(fill = collision_rate_per_1000), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(option = "inferno", name = "Collisions\nper 1,000") +
-  theme_void()
+map_variable("collision_rate_per_1000", "Collisions\nper 1,000")
 ```
 
 ## Neighbourhood characteristics
@@ -137,24 +141,15 @@ ggplot(neighbourhood_data) +
 [Describe Figures 4, 5 and 6: income, population density and residents aged 65 or more.]
 
 ```{r income-map, fig.cap="Median household income by neighbourhood (2021 Census)"}
-ggplot(neighbourhood_data) +
-  geom_sf(aes(fill = median_income), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(name = "Median\nincome ($)") +
-  theme_void()
+map_variable("median_income", "Median\nincome ($)")
 ```
 
 ```{r density-map, fig.cap="Population density by neighbourhood (2021 Census)"}
-ggplot(neighbourhood_data) +
-  geom_sf(aes(fill = pop_density), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(name = "People\nper sq. km") +
-  theme_void()
+map_variable("pop_density", "People\nper sq. km")
 ```
 
 ```{r age-map, fig.cap="Share of residents aged 65 or more by neighbourhood (2021 Census)"}
-ggplot(neighbourhood_data) +
-  geom_sf(aes(fill = pct_65plus), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(name = "% aged 65+") +
-  theme_void()
+map_variable("pct_65plus", "% aged 65+")
 ```
 
 ## Spatial autocorrelation
@@ -203,25 +198,12 @@ stargazer::stargazer(m_income, m_density, m_age, collision_model,
 [Describe Figure 9: the relationship between the collision rate and each variable.]
 
 ```{r scatterplots, fig.cap="Collision rate against income, population density and residents aged 65 or more", out.width="100%", fig.width=12, fig.height=4}
-p1 <- ggplot(model_cc, aes(x = median_income, y = collision_rate_per_1000)) +
-  geom_point(alpha = 0.6) +
-  geom_smooth(method = "lm") +
-  labs(x = "Median household income ($)", y = "Collisions per 1,000 residents") +
-  theme_minimal()
-
-p2 <- ggplot(model_cc, aes(x = pop_density, y = collision_rate_per_1000)) +
-  geom_point(alpha = 0.6) +
-  geom_smooth(method = "lm") +
-  labs(x = "Population density (per sq. km)", y = "Collisions per 1,000 residents") +
-  theme_minimal()
-
-p3 <- ggplot(model_cc, aes(x = pct_65plus, y = collision_rate_per_1000)) +
-  geom_point(alpha = 0.6) +
-  geom_smooth(method = "lm") +
-  labs(x = "Residents aged 65 or more (%)", y = "Collisions per 1,000 residents") +
-  theme_minimal()
-
-patchwork::wrap_plots(p1, p2, p3, ncol = 3)
+patchwork::wrap_plots(
+  plot_against_rate("median_income", "Median household income ($)"),
+  plot_against_rate("pop_density", "Population density (per sq. km)"),
+  plot_against_rate("pct_65plus", "Residents aged 65 or more (%)"),
+  ncol = 3
+)
 ```
 
 [Describe Table 3: whether the spatial error model fits better than the regular regression.]
