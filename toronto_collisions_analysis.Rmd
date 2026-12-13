@@ -82,7 +82,7 @@ boundary_url  <- "https://gis.toronto.ca/arcgis/rest/services/cot_geospatial26/F
 boundary_path <- "data/toronto_neighbourhoods.geojson"
 
 if (!file.exists(boundary_path)) {
-  # I ran into issues with R opening the link, even though the link worked in browser, extend timeout time if R fails to   # fetch the data
+  # Longer timeout in case the download is slow
   options(timeout = 120)
   download.file(boundary_url, destfile = boundary_path, mode = "wb", method = "libcurl")
 }
@@ -90,13 +90,9 @@ if (!file.exists(boundary_path)) {
 neighbourhoods <- st_read(boundary_path) %>%
   rename(neighbourhood_id = AREA_SHORT_CODE, neighbourhood_name = AREA_NAME) %>%
   select(neighbourhood_id, neighbourhood_name, geometry) %>%
-  st_transform(26917)  # NAD83 UTM Zone 17N (metres), needed for spatstat
-                         # projected coordinates, not lat/long degrees; I 
-                         # also do the same to collisions_sf in Section 2
-                         # via st_transform(collisions_sf, st_crs(neighbourhoods))
+  st_transform(26917)  # NAD83 UTM Zone 17N, in metres
 
-# Quick check before relying on this for joins later: do the ID formats
-# actually match ("042" vs "42" would mess up the join)
+# Check that the ID formats match ("042", not "42")
 sort(unique(neighbourhoods$neighbourhood_id))[1:10]
 sort(unique(collisions_raw$HOOD_158))[1:10]
 
@@ -139,14 +135,13 @@ census_data <- profiles_raw %>%
     population    = as.numeric(gsub(",", "", population)),
     median_income = as.numeric(gsub(",", "", median_income))
   )
-# "65 years and over" can appear in more than one age block, so find the first one
-# that comes after the 25% sample total row, and trim any indentation in the labels.
+# "65 years and over" appears more than once; use the first one after the total population row
 labels_trim <- str_trim(profiles_raw[[label_col]])
 i_total <- which(labels_trim == "Total - Age groups of the population - 25% sample data")[1]
 i_65    <- i_total + which(labels_trim[(i_total + 1):length(labels_trim)] == "65 years and over")[1]
 
-labels_trim[i_65]   # should print "65 years and over"
-i_65 - i_total      # how many rows below the total it was found (just a sanity check)
+labels_trim[i_65]
+i_65 - i_total
 ```
 
 
@@ -162,11 +157,11 @@ census_data <- census_data %>%
   mutate(pct_65plus = pop_65plus / population * 100)
 
 
-nrow(census_data)                        # should be 158
-sum(is.na(census_data$median_income))    # some small neighbourhoods get blocked with an x by StatCan for privacy
-sum(is.na(census_data$pct_65plus))       # should be 0 or very few
-sum(census_data$population)              # Quick check against Toronto's 2021 census total (supposed to be 2.79M)
-summary(census_data$pct_65plus)          # should sit between 0 and 100, typically around 10 to 25
+nrow(census_data)
+sum(is.na(census_data$median_income))    # income is suppressed in some small neighbourhoods
+sum(is.na(census_data$pct_65plus))
+sum(census_data$population)              # Toronto 2021 census total is about 2.79 million
+summary(census_data$pct_65plus)
 head(census_data)
 ```
 
@@ -209,9 +204,7 @@ collisions_ppp
 ## 2.1 Raw point maps by party type
 
 ```{r}
-# chars = "." (a small dot) instead of the default circle, at 700k points,
-# normal symbols completely overlap into a solid silhouette, which
-# hides the thing this plot is supposed to show
+# Small dots, so 700,000 points do not merge into one solid shape
 plot(split(collisions_ppp), main = "Collision locations by party type",
      chars = ".", cex = 1.2)
 ```
@@ -223,8 +216,7 @@ concentrated" before any aggregation to a neighborhood, the same kernel-density 
 in the bear-tracking lab.
 
 ```{r}
-# Adjusted the sigma by eye: tried 250, 500, 1000 and see which best shows/represents hotspots without either
-# looking like isolated points (too small) or one undifferentiated blob (too large)
+# sigma = 500 m, chosen after comparing 250, 500 and 1,000 m
 kd <- density(split(collisions_ppp), sigma = 500)
 plot(kd, main = "Kernel density of collisions by party type")
 ```
@@ -261,26 +253,8 @@ A full `envelope()` test (Monte Carlo K-function) is more rigorous but far
 more computationally expensive at this scale — see the optional block below.
 
 ```{r envelope-optional, eval=FALSE}
-# Optional, more rigorous version using Monte Carlo simulation envelopes.
-# eval=FALSE by default -- this chunk is NOT required for the analysis; the
-# nearest-neighbour ratio test in 2.3 already gives a fast, valid clustering
-# measure for all four party types. Only turn eval=TRUE on if your assignment
-# specifically requires a K-function/envelope test.
-#
-# Two performance traps, both already handled below:
-# 1. Running envelope() on the full Motor Vehicle group (~668k points) is NOT
-#    just slow, it's computationally infeasible: pairwise distances scale as
-#    n^2 (~4.5x10^11 pairs), which blows past any realistic memory/time
-#    budget regardless of mem.maxVSize() or similar tweaks -- subsample first.
-# 2. envelope() simulates a random comparison pattern inside the study window
-#    for each of its 99 iterations, and testing point-in-polygon against
-#    Toronto's real (highly detailed) boundary is what actually makes even
-#    the smaller groups slow -- not the K-function math itself. Converting
-#    the window to a pixel mask turns each containment test into an instant
-#    grid lookup instead. We rebuild each ppp via ppp() (rather than
-#    reassigning Window<- on an existing one) so spatstat safely drops any
-#    point that falls just outside the mask's pixel resolution right at the
-#    coastline, with a warning, instead of risking an error.
+# Not run (eval=FALSE): K-function envelopes. A 3,000-point sample of motor
+# vehicle collisions and a 50 m pixel window keep it fast enough.
 set.seed(1)
 fast_window <- as.mask(Window(collisions_ppp), eps = 50)  # 50m pixels
 
@@ -290,14 +264,11 @@ mv_sample <- mv_ppp_full[sample(mv_ppp_full$n, 3000)]
 env_mv <- envelope(mv_sample, fun = Kest, nsim = 99)
 plot(env_mv, main = "K-function envelope: Motor Vehicle collisions (n=3,000 subsample)")
 
-# Smaller groups (Pedestrian/Cyclist/Motorcycle) are small enough to run in full
+# Pedestrian collisions are few enough to use all of them
 ped_ppp <- unmark(collisions_ppp[marks(collisions_ppp) == "Pedestrian"])
 ped_ppp <- ppp(ped_ppp$x, ped_ppp$y, window = fast_window)
 env_ped <- envelope(ped_ppp, fun = Kest, nsim = 99)
 plot(env_ped, main = "K-function envelope: Pedestrian collisions")
-
-# Still too slow even after the mask conversion? Cut nsim down to 39 --
-# still a valid two-sided 5% Monte Carlo envelope test, just a coarser one.
 ```
 
 ---
@@ -305,13 +276,9 @@ plot(env_ped, main = "K-function envelope: Pedestrian collisions")
 # 3. Area data stage: aggregate to neighbourhoods
 
 ```{r aggregate-to-neighbourhoods}
-# Join directly on the neighbourhood ID rather than a spatial st_join: the
-# collisions data already carries HOOD_158, and we confirmed its codes match
-# the boundary file's neighbourhood_id exactly (both zero-padded "001".."158"),
-# so a spatial join would just reproduce that assignment with extra steps and
-# some risk of edge-case mismatches right at polygon boundaries.
+# Join by neighbourhood ID, since the collision data already has HOOD_158
 collision_counts <- collisions_raw %>%
-  filter(HOOD_158 != "NSA") %>%   # drop the small number of collisions with no neighbourhood assigned
+  filter(HOOD_158 != "NSA") %>%   # collisions with no neighbourhood
   rename(neighbourhood_id = HOOD_158) %>%
   count(neighbourhood_id, party_type) %>%
   pivot_wider(names_from = party_type, values_from = n, values_fill = 0) %>%
@@ -329,9 +296,7 @@ neighbourhood_data <- neighbourhoods %>%
     collision_rate_per_1000 = (total_collisions / population) * 1000
   )
 
-# Early warning, not a silent crash later: moran.test() in Section 4 errors
-# outright on any NA in collision_rate_per_1000, which happens if a
-# neighbourhood has population 0 or missing (division by zero/NA). Check now.
+# moran.test() fails on missing rates, so check for them
 cat("Neighbourhoods with zero/missing population:",
     sum(neighbourhood_data$population == 0 | is.na(neighbourhood_data$population)), "\n")
 cat("Non-finite collision rates (would break Section 4 if > 0):",
@@ -367,7 +332,7 @@ for (pt in party_types) {
     scale_fill_viridis_c(option = "inferno", name = "Count", trans = "sqrt") +
     theme_minimal() +
     labs(title = paste("Collision counts by neighbourhood —", pt))
-  print(p)  # required inside a loop -- ggplot objects don't auto-print like they do at top level
+  print(p)
 }
 ```
 
@@ -405,7 +370,7 @@ ggplot(neighbourhood_data) +
 # 4. Spatial autocorrelation: Moran's I and LISA
 
 This answers "is the collision-rate pattern across neighbourhoods
-significantly non-random?" — the same test as the opioid paper's Figure 7/8.
+significantly non-random?"
 
 ```{r spatial-weights}
 # Queen contiguity neighbours (shares an edge or corner)
@@ -701,34 +666,3 @@ key <- list(
 )
 str(key)
 ```
-
----
-
-
-Moran's I was `` `r round(key$moran_I, 3)` `` (p = `` `r round(key$moran_p, 3)` ``), and the model explained `` `r round(100 * key$adj_r2, 1)` `` percent of the variance.
-
-To cite a figure or table in the PDF, give the chunk a name (all the ones above have one) and write `Figure \ref{fig:lisa-map}` or `Table \ref{tab:regression}` in the text.
-
----
-
-
-````
-# Analysis
-
-[Walk through the figures in order, the way the opioid paper does. For each one say what it shows and what you conclude.
-Point patterns: where the kernel density peaks (the downtown core) and what the nearest-neighbour ratios say, with the coincident points caveat from Step 11.
-Rate map and Moran's I: report Moran's I, its z and p-value, and the permutation p-value. Our current global result is weak (I = 0.056, p = 0.086), so say that plainly.
-LISA: name the High-High and Low-High neighbourhoods from the table and say how many survive the FDR adjustment.
-Regression: coefficients with units from the table, adjusted R squared, the residual Moran's I, and whether the spatial error model changes the conclusions.
-By party type: which covariates differ across the four columns.]
-
-# Discussion and limitations
-
-[Cover the points that apply to our results, each in its own short paragraph.
-Weak fit: our two-variable run gave an R squared of 0.04 (adjusted 0.02), so the covariates explain little of the variation. Report the three-variable figures.
-Denominator: the rate divides by residents, but collisions involve everyone driving through. Neighbourhoods with highways, industrial land or few residents (see the top-rates table) get inflated rates.
-Time: collisions run over several years and the census is from 2021, so the rate is cumulative and the covariates are a snapshot.
-Location: coordinates in the collision data are approximate (see the coordinate pair count from Step 5), and some points fell outside the study window (key$n_rejected).
-Scale: results depend on the 158-neighbourhood boundaries (modifiable areal unit problem), and neighbourhood averages say nothing about individual drivers or residents (ecological fallacy).
-Multiple testing: LISA p-values before and after adjustment.
-Wording: report associations. Our model does not support causal language.]
