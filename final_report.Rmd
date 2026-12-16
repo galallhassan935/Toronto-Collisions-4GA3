@@ -15,9 +15,9 @@ abstract: |
 output: pdf_document
 ---
 
-```{r analysis, include=FALSE, cache=TRUE}
+```{r analysis, include=FALSE, cache=TRUE, cache.extra=tools::md5sum("collisions_analysis_simple.Rmd")}
 options(knitr.duplicate.label = "allow")
-source(knitr::purl("toronto_collisions_analysis.Rmd", output = tempfile(), quiet = TRUE))
+source(knitr::purl("collisions_analysis_simple.Rmd", output = tempfile(), quiet = TRUE))
 ```
 
 ```{r setup, include=FALSE}
@@ -46,6 +46,15 @@ plot_against_rate <- function(variable, xlab) {
     labs(x = xlab, y = "Collisions per 1,000 residents") +
     theme_minimal()
 }
+
+# Plot the collision rate against one variable, with a smooth (LOESS) trend line
+plot_trend <- function(variable, xlab) {
+  ggplot(model_cc, aes(x = .data[[variable]], y = collision_rate_per_1000)) +
+    geom_point(alpha = 0.6) +
+    geom_smooth(method = "loess") +
+    labs(x = xlab, y = "Collisions per 1,000 residents") +
+    theme_minimal()
+}
 ```
 
 # Introduction
@@ -62,11 +71,23 @@ ggplot(neighbourhoods) +
 
 # Data
 
-The data used for this study cover a `r n_years`-year period from `r study_years[1]` to `r study_years[2]`. The collision data were retrieved from the Toronto Police Service Public Safety Data Portal (Toronto Police Service 2026). After removing records with missing coordinates, the data include `r format(nrow(collisions_raw), big.mark = ",")` collisions. Each collision was given one party type based on the road users involved: pedestrian, cyclist, motorcycle or motor vehicle. When more than one applied, pedestrians were given priority, followed by cyclists and then motorcycles. The 158 neighbourhood boundaries used to group the collisions were retrieved from the City of Toronto Open Data Portal (City of Toronto 2022). The neighbourhood variables come from the 2021 Census neighbourhood profiles (City of Toronto 2023): the total population, the median household income in 2020, and the number of residents aged 65 or older, which was converted to a percentage of the population. The median income is not reported for a few small neighbourhoods for privacy reasons.
+The data used for this study cover a `r n_years`-year period from `r study_years[1]` to `r study_years[2]`. The collision data were retrieved from the Toronto Police Service Public Safety Data Portal (Toronto Police Service 2026). After removing records with missing coordinates, the data include `r format(nrow(collisions_raw), big.mark = ",")` collisions. Each collision was given one party type based on the road users involved: pedestrian, cyclist, motorcycle or motor vehicle. When more than one applied, pedestrians were given priority, followed by cyclists and then motorcycles. The 158 neighbourhood boundaries used to group the collisions were retrieved from the City of Toronto Open Data Portal (City of Toronto 2022). The neighbourhood variables come from the 2021 Census neighbourhood profiles (City of Toronto 2023): the total population, the median household income in 2020, and the number of residents aged 65 or older, which was converted to a percentage of the population. All `r key$n_hoods` neighbourhoods have a reported median income in this version of the profiles, so no neighbourhood was dropped from the models. The collision locations are rounded to the nearest intersection, so many collisions share the same coordinates: `r format(nrow(dplyr::distinct(collisions_raw, longitude, latitude)), big.mark = ",")` distinct locations for `r format(nrow(collisions_raw), big.mark = ",")` collisions. The collision file is too large to submit with the report, and the Appendix explains how to download it.
 
 # Methods
 
-This study uses RStudio to analyze the spatial pattern of traffic collisions in Toronto and their relationship with neighbourhood characteristics. First, the collisions were treated as a point pattern. Kernel density estimation with a bandwidth of 500 metres was used to show where collisions are concentrated for each party type, and the nearest-neighbour ratio was used to test whether the points are clustered compared with complete spatial randomness. Next, the collisions were counted in each neighbourhood and converted into a rate per 1,000 residents, and population density was calculated from the population and the area of each neighbourhood. Choropleth maps were made of the collision rate and of the neighbourhood variables. To test whether the collision rate is spatially autocorrelated, queen contiguity spatial weights were used to calculate the global Moran's I (Moran 1950), with a permutation test of 999 simulations, and local Moran's I (Anselin 1995) to find hot and cold spots. Finally, the collision rate was regressed on median household income, population density and the percentage of residents aged 65 or older. The residuals of the model were tested for spatial autocorrelation, and a spatial error model and a spatial lag model were fitted to check whether accounting for spatial autocorrelation changes the results.
+This study uses R (R Core Team 2026) in RStudio to analyze the spatial pattern of traffic collisions in Toronto and their relationship with neighbourhood characteristics.
+
+**Point pattern.** The collisions were first mapped as a point pattern, and kernel density estimation with a bandwidth of 500 metres was used to show where collisions of each party type are concentrated. The bandwidth was chosen after comparing 250, 500 and 1,000 metres. The kernel density is used only as a descriptive map. Collisions happen on the road network and their locations are rounded to intersections, so a test against complete spatial randomness would find clustering almost by construction and would not tell us much about neighbourhoods. For this reason the rest of the analysis is based on rates by neighbourhood.
+
+**Rates and maps.** The collisions were counted in each neighbourhood and divided by the population to get a rate per 1,000 residents over the whole study period. Population density was calculated from the population and the area of each neighbourhood. Choropleth maps were made of the collision rate and of the neighbourhood variables.
+
+**Spatial autocorrelation.** Queen contiguity spatial weights, row-standardized, were used to calculate the global Moran's I of the collision rate (Moran 1950), with a permutation test of 999 simulations, and the local Moran's I (Anselin 1995) to find clusters of high and low rates.
+
+**Regression.** The collision rate was regressed on median household income (in units of $10,000), population density (in units of 1,000 people per sq. km) and the percentage of residents aged 65 or older, using ordinary least squares (OLS). The residuals were checked with the Shapiro-Wilk test for normality, the Breusch-Pagan test for constant variance, and Moran's I for spatial autocorrelation. Income and population density are right-skewed, so each of the three covariates was then transformed with the natural log and with the inverse (1/x), one variable at a time, while the other two were left unchanged. Changing only one variable at a time shows which transformation is responsible for any change in fit. This gives seven OLS models, the baseline and six transformed models, and each was compared with the same diagnostics and with the Akaike Information Criterion (AIC).
+
+**Spatial models.** Lagrange multiplier tests (Anselin 1988) on the baseline OLS model were used to compare a spatial error model with a spatial lag model. A spatial error model was then fitted for each of the seven OLS models, and its residuals were tested with the Shapiro-Wilk test and Moran's I. All 14 models share the same response, so their AIC values can be compared directly. The final model was chosen as the model with the lowest AIC among those whose residuals are no longer spatially autocorrelated (Moran's I p > 0.05), with the Shapiro-Wilk result used to break ties. A spatial lag model with the same variables as the final model was fitted for comparison.
+
+**Checks.** The collision rate is itself right-skewed, so the final model was also fitted with the log of the collision rate as the response, to check whether the conclusions depend on the normality of the residuals. Finally, the final model was fitted separately for the collision rate of each party type.
 
 # Results
 
@@ -74,13 +95,6 @@ This study uses RStudio to analyze the spatial pattern of traffic collisions in 
 
 ```{r kernel-density, fig.cap="Kernel density of collisions by party type", out.width="100%"}
 plot(kd, main = "")
-```
-
-```{r nn-table}
-knitr::kable(nn_summary,
-             col.names = c("Party type", "Collisions", "Observed mean distance",
-                           "Expected mean distance (CSR)", "Ratio"),
-             caption = "Nearest-neighbour test by party type")
 ```
 
 ## Collision rates
@@ -140,18 +154,62 @@ stargazer::stargazer(m_income, m_density, m_age, collision_model,
                      omit.stat = c("f", "ser"))
 ```
 
-```{r scatterplots, fig.cap="Collision rate against income, population density and residents aged 65 or more", out.width="100%", fig.width=12, fig.height=4}
+```{r trend-scatterplots, fig.cap="Collision rate against median household income and population density, with a smooth (LOESS) trend line", out.width="100%", fig.width=11, fig.height=4}
 patchwork::wrap_plots(
-  plot_against_rate("median_income", "Median household income ($)"),
-  plot_against_rate("pop_density", "Population density (per sq. km)"),
-  plot_against_rate("pct_65plus", "Residents aged 65 or more (%)"),
-  ncol = 3
+  plot_trend("median_income", "Median household income ($)"),
+  plot_trend("pop_density", "Population density (per sq. km)"),
+  ncol = 2
 )
 ```
 
+```{r age-scatterplot, fig.cap="Collision rate against residents aged 65 or more", out.width="60%", fig.width=5, fig.height=4}
+plot_against_rate("pct_65plus", "Residents aged 65 or more (%)")
+```
+
+```{r ols-table}
+knitr::kable(ols_compare, booktabs = TRUE,
+             caption = "Linear models with one covariate transformed at a time")
+```
+
+```{r lm-test-table}
+knitr::kable(lm_test_table, booktabs = TRUE,
+             caption = "Lagrange multiplier tests on the baseline linear model")
+```
+
+```{r sem-table}
+knitr::kable(sem_compare, booktabs = TRUE,
+             caption = "Spatial error models with one covariate transformed at a time")
+```
+
+```{r final-model-table}
+knitr::kable(round(summary(final_sem)$Coef, 4), booktabs = TRUE,
+             col.names = c("Estimate", "Std. error", "z", "p-value"),
+             caption = paste0("Final model: spatial error model with the log of population density (lambda = ",
+                              round(final_sem$lambda, 3), ")"))
+```
+
 ```{r model-table}
-knitr::kable(model_compare,
-             caption = "Regression and spatial models compared")
+knitr::kable(model_compare, booktabs = TRUE,
+             caption = "Final model as a linear, spatial error and spatial lag model")
+```
+
+```{r qq-plot, fig.cap="Normal Q-Q plots of the residuals of the final linear model and the final spatial error model", out.width="100%", fig.width=10, fig.height=5}
+par(mfrow = c(1, 2))
+qqnorm(resid(final_ols), main = "OLS, log density")
+qqline(resid(final_ols))
+qqnorm(residuals(final_sem), main = "Spatial error, log density")
+qqline(residuals(final_sem))
+par(mfrow = c(1, 1))
+```
+
+```{r log-rate-table}
+knitr::kable(log_rate_compare, booktabs = TRUE,
+             caption = "Final model with the log of the collision rate as the response")
+```
+
+```{r party-table}
+knitr::kable(party_compare, booktabs = TRUE,
+             caption = "Final model form fitted to the collision rate of each party type")
 ```
 
 # Analysis
@@ -162,6 +220,8 @@ knitr::kable(model_compare,
 
 # References
 
+Anselin, L. 1988. *Spatial Econometrics: Methods and Models*. Dordrecht: Kluwer Academic.
+
 Anselin, L. 1995. "Local Indicators of Spatial Association - LISA." *Geographical Analysis* 27 (2): 93-115.
 
 City of Toronto. 2023. "Neighbourhood Profiles." City of Toronto Open Data. https://open.toronto.ca/dataset/neighbourhood-profiles/.
@@ -170,4 +230,17 @@ City of Toronto. 2022. "Neighbourhoods." City of Toronto Open Data. https://open
 
 Moran, P. A. P. 1950. "Notes on Continuous Stochastic Phenomena." *Biometrika* 37 (1/2): 17-23.
 
+R Core Team. 2026. *R: A Language and Environment for Statistical Computing*. Vienna: R Foundation for Statistical Computing. https://www.R-project.org/.
+
 Toronto Police Service. 2026. "Traffic Collisions (Open Data)." https://data.tps.ca/datasets/bc4c72a793014a55a674984ef175a6f3.
+
+# Appendix: Data availability
+
+The census profiles and the neighbourhood boundaries are small and are included with this submission in the `data` folder. The collision file (about 160 MB) is too large to include in a .zip file or to send by email. To reproduce the analysis:
+
+1. Download the code and the small data files from the project repository: https://github.com/galallhassan935/Toronto-Collisions-4GA3.
+2. Open the Toronto Police Service "Traffic Collisions (Open Data)" page (https://data.tps.ca/datasets/bc4c72a793014a55a674984ef175a6f3), choose **Download**, and download the full dataset as a CSV file.
+3. Save the CSV file in the `data` folder without changing its name. The code uses any file whose name starts with `Traffic_Collisions` and ends in `.csv`.
+4. Open `4GA3 - Report.Rproj` in RStudio and knit `final_report.Rmd`. It runs `collisions_analysis_simple.Rmd`, which contains all the analysis code.
+
+The data in the portal are updated over time, so a newer download may include more recent collisions and give slightly different numbers. This report used the version downloaded in December 2026, which covers `r study_years[1]` to `r study_years[2]`.

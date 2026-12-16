@@ -36,9 +36,20 @@ library(lmtest)
 
 ## 1.1 Collisions
 
-The collision data come from the Toronto Police Service open data portal. Rows with missing coordinates are removed. Each collision is given one party type: pedestrian first, then cyclist, then motorcycle, and motor vehicle for everything else.
+The collision data come from the Toronto Police Service open data portal. The file is too large to share in the repository, so it has to be downloaded first and saved in the `data` folder (see `README.md`). The portal adds a number to the file name, so any file whose name starts with `Traffic_Collisions` is used:
 ```{r}
-collisions_raw <- read.csv("data/Traffic_Collisions_Open_Data_8128730402587031536.csv")
+collisions_file <- list.files("data", pattern = "^Traffic_Collisions.*\\.csv$", full.names = TRUE)
+
+if (length(collisions_file) == 0) {
+  stop("The collisions CSV is missing. Download it and save it in the data folder (see README.md).")
+}
+
+collisions_file
+```
+
+Rows with missing coordinates are removed. Each collision is given one party type: pedestrian first, then cyclist, then motorcycle, and motor vehicle for everything else.
+```{r}
+collisions_raw <- read.csv(collisions_file[1])
 
 collisions_raw <- collisions_raw |>
   rename(longitude = LONG_WGS84,
@@ -99,7 +110,7 @@ census_data <- census_data |>
 summary(census_data)
 ```
 
-Some small neighbourhoods have no median income, because Statistics Canada suppresses it for privacy.
+All 158 neighbourhoods have a median income in this version of the profiles.
 
 # 2. Point patterns
 
@@ -371,17 +382,21 @@ vif(collision_model)
 AIC(collision_model_base, collision_model)
 ```
 
+Income and population density are right-skewed, and the points bunch up at low values, so a straight line may not describe the trend well. Instead, each plot uses a LOESS line: a smooth curve that follows the points without forcing a shape on them. The grey band shows the uncertainty of the line. If the trend drops quickly at low values and then levels off, a log or inverse transformation should fit better:
 ```{r}
 ggplot(model_cc, aes(x = median_income, y = collision_rate_per_1000)) +
   geom_point() +
-  geom_smooth(method = "lm") +
+  geom_smooth(method = "loess") +
   labs(x = "Median household income ($)", y = "Collisions per 1,000")
 
 ggplot(model_cc, aes(x = pop_density, y = collision_rate_per_1000)) +
   geom_point() +
-  geom_smooth(method = "lm") +
+  geom_smooth(method = "loess") +
   labs(x = "Population density (per sq. km)", y = "Collisions per 1,000")
+```
 
+The share of residents aged 65 or more is not skewed, so it is plotted as it is:
+```{r}
 ggplot(model_cc, aes(x = pct_65plus, y = collision_rate_per_1000)) +
   geom_point() +
   geom_smooth(method = "lm") +
@@ -412,32 +427,252 @@ ggplot(neighbourhood_data) +
 lm.morantest(collision_model, lw, zero.policy = TRUE)
 ```
 
-## 5.3 Spatial models
+## 5.3 Lagrange multiplier tests
 
-Spatial error model and spatial lag model:
+The Lagrange multiplier tests compare a spatial error model with a spatial lag model. The robust versions (adjRSerr and adjRSlag) are used when both simple tests are significant:
 ```{r}
-sem <- errorsarlm(collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
-                  data = model_cc,
-                  listw = lw,
-                  zero.policy = TRUE)
-summary(sem)
+lm_tests <- lm.RStests(collision_model, lw, test = "all", zero.policy = TRUE)
+lm_tests
 
-slm <- lagsarlm(collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
-                data = model_cc,
-                listw = lw,
-                zero.policy = TRUE)
-summary(slm)
+lm_test_table <- data.frame(
+  Test = c("Error (RSerr)", "Lag (RSlag)", "Robust error (adjRSerr)", "Robust lag (adjRSlag)"),
+  Statistic = round(unname(c(lm_tests$RSerr$statistic, lm_tests$RSlag$statistic,
+                      lm_tests$adjRSerr$statistic, lm_tests$adjRSlag$statistic)), 3),
+  `p-value` = round(c(lm_tests$RSerr$p.value, lm_tests$RSlag$p.value,
+                      lm_tests$adjRSerr$p.value, lm_tests$adjRSlag$p.value), 3),
+  check.names = FALSE
+)
+
+lm_test_table
 ```
 
-Compare the models by AIC and by Moran's I of their residuals:
+## 5.4 Transformed covariates
+
+Each covariate is transformed one at a time with the log and with the inverse, and the other two are left as they are. If more than one variable were changed at once, we could not tell which change made the difference. The baseline is `collision_model` from section 5.1:
 ```{r}
-res_ols <- lm.morantest(collision_model, lw, zero.policy = TRUE)
-res_sem <- moran.test(residuals(sem), lw, zero.policy = TRUE)
-res_slm <- moran.test(residuals(slm), lw, zero.policy = TRUE)
+ols_base <- collision_model
+
+ols_log_inc <- lm(collision_rate_per_1000 ~ log(income_10k) + density_1k + pct_65plus, data = model_cc)
+ols_inv_inc <- lm(collision_rate_per_1000 ~ I(1/income_10k) + density_1k + pct_65plus, data = model_cc)
+ols_log_den <- lm(collision_rate_per_1000 ~ income_10k + log(density_1k) + pct_65plus, data = model_cc)
+ols_inv_den <- lm(collision_rate_per_1000 ~ income_10k + I(1/density_1k) + pct_65plus, data = model_cc)
+ols_log_age <- lm(collision_rate_per_1000 ~ income_10k + density_1k + log(pct_65plus), data = model_cc)
+ols_inv_age <- lm(collision_rate_per_1000 ~ income_10k + density_1k + I(1/pct_65plus), data = model_cc)
+
+summary(ols_log_inc)
+summary(ols_inv_inc)
+summary(ols_log_den)
+summary(ols_inv_den)
+summary(ols_log_age)
+summary(ols_inv_age)
+```
+
+Shapiro-Wilk test of the residuals of each model:
+```{r}
+sw_ols_base <- shapiro.test(resid(ols_base))
+sw_ols_log_inc <- shapiro.test(resid(ols_log_inc))
+sw_ols_inv_inc <- shapiro.test(resid(ols_inv_inc))
+sw_ols_log_den <- shapiro.test(resid(ols_log_den))
+sw_ols_inv_den <- shapiro.test(resid(ols_inv_den))
+sw_ols_log_age <- shapiro.test(resid(ols_log_age))
+sw_ols_inv_age <- shapiro.test(resid(ols_inv_age))
+
+sw_ols_log_inc
+sw_ols_inv_inc
+sw_ols_log_den
+sw_ols_inv_den
+sw_ols_log_age
+sw_ols_inv_age
+```
+
+Breusch-Pagan test of each model:
+```{r}
+bp_ols_base <- bptest(ols_base)
+bp_ols_log_inc <- bptest(ols_log_inc)
+bp_ols_inv_inc <- bptest(ols_inv_inc)
+bp_ols_log_den <- bptest(ols_log_den)
+bp_ols_inv_den <- bptest(ols_inv_den)
+bp_ols_log_age <- bptest(ols_log_age)
+bp_ols_inv_age <- bptest(ols_inv_age)
+```
+
+Moran's I of the residuals of each model:
+```{r}
+mi_ols_base <- lm.morantest(ols_base, lw, zero.policy = TRUE)
+mi_ols_log_inc <- lm.morantest(ols_log_inc, lw, zero.policy = TRUE)
+mi_ols_inv_inc <- lm.morantest(ols_inv_inc, lw, zero.policy = TRUE)
+mi_ols_log_den <- lm.morantest(ols_log_den, lw, zero.policy = TRUE)
+mi_ols_inv_den <- lm.morantest(ols_inv_den, lw, zero.policy = TRUE)
+mi_ols_log_age <- lm.morantest(ols_log_age, lw, zero.policy = TRUE)
+mi_ols_inv_age <- lm.morantest(ols_inv_age, lw, zero.policy = TRUE)
+```
+
+All the linear models in one table:
+```{r}
+model_names <- c("Baseline", "Log income", "1 / income", "Log density",
+                 "1 / density", "Log % 65+", "1 / % 65+")
+
+ols_compare <- data.frame(
+  Model = model_names,
+  R2 = round(c(summary(ols_base)$r.squared, summary(ols_log_inc)$r.squared,
+               summary(ols_inv_inc)$r.squared, summary(ols_log_den)$r.squared,
+               summary(ols_inv_den)$r.squared, summary(ols_log_age)$r.squared,
+               summary(ols_inv_age)$r.squared), 3),
+  `Adj. R2` = round(c(summary(ols_base)$adj.r.squared, summary(ols_log_inc)$adj.r.squared,
+                      summary(ols_inv_inc)$adj.r.squared, summary(ols_log_den)$adj.r.squared,
+                      summary(ols_inv_den)$adj.r.squared, summary(ols_log_age)$adj.r.squared,
+                      summary(ols_inv_age)$adj.r.squared), 3),
+  AIC = round(c(AIC(ols_base), AIC(ols_log_inc), AIC(ols_inv_inc), AIC(ols_log_den),
+                AIC(ols_inv_den), AIC(ols_log_age), AIC(ols_inv_age)), 1),
+  `Shapiro-Wilk W` = round(c(sw_ols_base$statistic, sw_ols_log_inc$statistic,
+                             sw_ols_inv_inc$statistic, sw_ols_log_den$statistic,
+                             sw_ols_inv_den$statistic, sw_ols_log_age$statistic,
+                             sw_ols_inv_age$statistic), 3),
+  `Shapiro-Wilk p` = format.pval(c(sw_ols_base$p.value, sw_ols_log_inc$p.value,
+                              sw_ols_inv_inc$p.value, sw_ols_log_den$p.value,
+                              sw_ols_inv_den$p.value, sw_ols_log_age$p.value,
+                              sw_ols_inv_age$p.value), digits = 3),
+  `Breusch-Pagan p` = round(c(bp_ols_base$p.value, bp_ols_log_inc$p.value,
+                              bp_ols_inv_inc$p.value, bp_ols_log_den$p.value,
+                              bp_ols_inv_den$p.value, bp_ols_log_age$p.value,
+                              bp_ols_inv_age$p.value), 3),
+  `Moran's I` = round(c(mi_ols_base$estimate[1], mi_ols_log_inc$estimate[1],
+                        mi_ols_inv_inc$estimate[1], mi_ols_log_den$estimate[1],
+                        mi_ols_inv_den$estimate[1], mi_ols_log_age$estimate[1],
+                        mi_ols_inv_age$estimate[1]), 3),
+  `Moran's I p` = round(c(mi_ols_base$p.value, mi_ols_log_inc$p.value,
+                          mi_ols_inv_inc$p.value, mi_ols_log_den$p.value,
+                          mi_ols_inv_den$p.value, mi_ols_log_age$p.value,
+                          mi_ols_inv_age$p.value), 3),
+  check.names = FALSE
+)
+
+ols_compare
+```
+
+## 5.5 Spatial error models
+
+A spatial error model is fitted for each of the seven linear models:
+```{r}
+sem_base <- errorsarlm(collision_rate_per_1000 ~ income_10k + density_1k + pct_65plus,
+                       data = model_cc, listw = lw, zero.policy = TRUE)
+sem_log_inc <- errorsarlm(collision_rate_per_1000 ~ log(income_10k) + density_1k + pct_65plus,
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+sem_inv_inc <- errorsarlm(collision_rate_per_1000 ~ I(1/income_10k) + density_1k + pct_65plus,
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+sem_log_den <- errorsarlm(collision_rate_per_1000 ~ income_10k + log(density_1k) + pct_65plus,
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+sem_inv_den <- errorsarlm(collision_rate_per_1000 ~ income_10k + I(1/density_1k) + pct_65plus,
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+sem_log_age <- errorsarlm(collision_rate_per_1000 ~ income_10k + density_1k + log(pct_65plus),
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+sem_inv_age <- errorsarlm(collision_rate_per_1000 ~ income_10k + density_1k + I(1/pct_65plus),
+                          data = model_cc, listw = lw, zero.policy = TRUE)
+
+summary(sem_base)
+summary(sem_log_inc)
+summary(sem_inv_inc)
+summary(sem_log_den)
+summary(sem_inv_den)
+summary(sem_log_age)
+summary(sem_inv_age)
+```
+
+Shapiro-Wilk test and Moran's I of the residuals of each spatial error model:
+```{r}
+sw_sem_base <- shapiro.test(residuals(sem_base))
+sw_sem_log_inc <- shapiro.test(residuals(sem_log_inc))
+sw_sem_inv_inc <- shapiro.test(residuals(sem_inv_inc))
+sw_sem_log_den <- shapiro.test(residuals(sem_log_den))
+sw_sem_inv_den <- shapiro.test(residuals(sem_inv_den))
+sw_sem_log_age <- shapiro.test(residuals(sem_log_age))
+sw_sem_inv_age <- shapiro.test(residuals(sem_inv_age))
+
+mi_sem_base <- moran.test(residuals(sem_base), lw, zero.policy = TRUE)
+mi_sem_log_inc <- moran.test(residuals(sem_log_inc), lw, zero.policy = TRUE)
+mi_sem_inv_inc <- moran.test(residuals(sem_inv_inc), lw, zero.policy = TRUE)
+mi_sem_log_den <- moran.test(residuals(sem_log_den), lw, zero.policy = TRUE)
+mi_sem_inv_den <- moran.test(residuals(sem_inv_den), lw, zero.policy = TRUE)
+mi_sem_log_age <- moran.test(residuals(sem_log_age), lw, zero.policy = TRUE)
+mi_sem_inv_age <- moran.test(residuals(sem_inv_age), lw, zero.policy = TRUE)
+```
+
+All the spatial error models in one table. The p-value of lambda comes from the likelihood ratio test in `summary()`:
+```{r}
+sem_compare <- data.frame(
+  Model = model_names,
+  AIC = round(c(AIC(sem_base), AIC(sem_log_inc), AIC(sem_inv_inc), AIC(sem_log_den),
+                AIC(sem_inv_den), AIC(sem_log_age), AIC(sem_inv_age)), 1),
+  Lambda = round(c(sem_base$lambda, sem_log_inc$lambda, sem_inv_inc$lambda,
+                   sem_log_den$lambda, sem_inv_den$lambda, sem_log_age$lambda,
+                   sem_inv_age$lambda), 3),
+  `Lambda p` = round(c(summary(sem_base)$LR1$p.value, summary(sem_log_inc)$LR1$p.value,
+                       summary(sem_inv_inc)$LR1$p.value, summary(sem_log_den)$LR1$p.value,
+                       summary(sem_inv_den)$LR1$p.value, summary(sem_log_age)$LR1$p.value,
+                       summary(sem_inv_age)$LR1$p.value), 3),
+  `Shapiro-Wilk W` = round(c(sw_sem_base$statistic, sw_sem_log_inc$statistic,
+                             sw_sem_inv_inc$statistic, sw_sem_log_den$statistic,
+                             sw_sem_inv_den$statistic, sw_sem_log_age$statistic,
+                             sw_sem_inv_age$statistic), 3),
+  `Shapiro-Wilk p` = format.pval(c(sw_sem_base$p.value, sw_sem_log_inc$p.value,
+                              sw_sem_inv_inc$p.value, sw_sem_log_den$p.value,
+                              sw_sem_inv_den$p.value, sw_sem_log_age$p.value,
+                              sw_sem_inv_age$p.value), digits = 3),
+  `Moran's I` = round(c(mi_sem_base$estimate[1], mi_sem_log_inc$estimate[1],
+                        mi_sem_inv_inc$estimate[1], mi_sem_log_den$estimate[1],
+                        mi_sem_inv_den$estimate[1], mi_sem_log_age$estimate[1],
+                        mi_sem_inv_age$estimate[1]), 3),
+  `Moran's I p` = round(c(mi_sem_base$p.value, mi_sem_log_inc$p.value,
+                          mi_sem_inv_inc$p.value, mi_sem_log_den$p.value,
+                          mi_sem_inv_den$p.value, mi_sem_log_age$p.value,
+                          mi_sem_inv_age$p.value), 3),
+  check.names = FALSE
+)
+
+sem_compare
+```
+
+## 5.6 Choosing the final model
+
+All 14 models have the same response (collisions per 1,000), so their AIC values can be compared. The rule is: keep the models whose residuals are no longer spatially autocorrelated (Moran's I p > 0.05), then take the one with the lowest AIC. If two are tied, the one with the better Shapiro-Wilk result is preferred:
+```{r}
+all_compare <- data.frame(
+  Model = c(paste("OLS:", model_names), paste("SEM:", model_names)),
+  AIC = c(ols_compare$AIC, sem_compare$AIC),
+  `Moran's I p` = c(ols_compare$`Moran's I p`, sem_compare$`Moran's I p`),
+  `Shapiro-Wilk p` = c(ols_compare$`Shapiro-Wilk p`, sem_compare$`Shapiro-Wilk p`),
+  check.names = FALSE
+)
+
+clean_models <- all_compare[all_compare$`Moran's I p` > 0.05, ]
+clean_models <- clean_models[order(clean_models$AIC), ]
+clean_models
+```
+
+The first row is the spatial error model with the log of population density, so it is the final model. Its linear version is kept for comparison:
+```{r}
+final_ols <- ols_log_den
+final_sem <- sem_log_den
+
+summary(final_sem)
+```
+
+A spatial lag model with the same variables, for comparison:
+```{r}
+final_slm <- lagsarlm(collision_rate_per_1000 ~ income_10k + log(density_1k) + pct_65plus,
+                      data = model_cc, listw = lw, zero.policy = TRUE)
+summary(final_slm)
+```
+
+Compare the three versions of the final model by AIC and by Moran's I of their residuals:
+```{r}
+res_ols <- lm.morantest(final_ols, lw, zero.policy = TRUE)
+res_sem <- moran.test(residuals(final_sem), lw, zero.policy = TRUE)
+res_slm <- moran.test(residuals(final_slm), lw, zero.policy = TRUE)
 
 model_compare <- data.frame(
   Model = c("OLS", "Spatial error", "Spatial lag"),
-  AIC = round(c(AIC(collision_model), AIC(sem), AIC(slm)), 1),
+  AIC = round(c(AIC(final_ols), AIC(final_sem), AIC(final_slm)), 1),
   `Moran's I of residuals` = round(unname(c(res_ols$estimate[1], res_sem$estimate[1], res_slm$estimate[1])), 3),
   `p-value` = round(c(res_ols$p.value, res_sem$p.value, res_slm$p.value), 3),
   check.names = FALSE
@@ -446,28 +681,85 @@ model_compare <- data.frame(
 model_compare
 ```
 
-## 5.4 Log model
-
-The rate, income and density are right-skewed, so the model is also fitted on a log scale:
+Normal Q-Q plots of the residuals of the final linear model and the final spatial error model:
 ```{r}
-model_log <- lm(log(collision_rate_per_1000) ~ log(median_income) + log(pop_density) + pct_65plus,
-                data = model_cc)
-summary(model_log)
-lm.morantest(model_log, lw, zero.policy = TRUE)
+par(mfrow = c(1, 2))
+qqnorm(resid(final_ols), main = "OLS, log density")
+qqline(resid(final_ols))
+qqnorm(residuals(final_sem), main = "Spatial error, log density")
+qqline(residuals(final_sem))
+par(mfrow = c(1, 1))
 ```
 
-## 5.5 Models by party type
+## 5.7 Check with the log of the collision rate
 
+The collision rate itself is right-skewed, which is probably why the Shapiro-Wilk test fails for every model above. As a check, the final model is fitted again with the log of the rate as the response. Its AIC cannot be compared with the models above, because the response is different:
 ```{r}
-model_mv <- lm(rate_mv ~ income_10k + density_1k + pct_65plus, data = model_cc)
-model_cyc <- lm(rate_cyc ~ income_10k + density_1k + pct_65plus, data = model_cc)
-model_ped <- lm(rate_ped ~ income_10k + density_1k + pct_65plus, data = model_cc)
-model_moto <- lm(rate_moto ~ income_10k + density_1k + pct_65plus, data = model_cc)
+ols_log_rate <- lm(log(collision_rate_per_1000) ~ income_10k + log(density_1k) + pct_65plus,
+                   data = model_cc)
+sem_log_rate <- errorsarlm(log(collision_rate_per_1000) ~ income_10k + log(density_1k) + pct_65plus,
+                           data = model_cc, listw = lw, zero.policy = TRUE)
+
+summary(ols_log_rate)
+summary(sem_log_rate)
+
+sw_ols_log_rate <- shapiro.test(resid(ols_log_rate))
+sw_sem_log_rate <- shapiro.test(residuals(sem_log_rate))
+mi_ols_log_rate <- lm.morantest(ols_log_rate, lw, zero.policy = TRUE)
+mi_sem_log_rate <- moran.test(residuals(sem_log_rate), lw, zero.policy = TRUE)
+
+log_rate_compare <- data.frame(
+  Model = c("OLS, log rate", "Spatial error, log rate"),
+  AIC = round(c(AIC(ols_log_rate), AIC(sem_log_rate)), 1),
+  `Shapiro-Wilk W` = round(c(sw_ols_log_rate$statistic, sw_sem_log_rate$statistic), 3),
+  `Shapiro-Wilk p` = format.pval(c(sw_ols_log_rate$p.value, sw_sem_log_rate$p.value), digits = 3),
+  `Moran's I` = round(unname(c(mi_ols_log_rate$estimate[1], mi_sem_log_rate$estimate[1])), 3),
+  `Moran's I p` = round(c(mi_ols_log_rate$p.value, mi_sem_log_rate$p.value), 3),
+  check.names = FALSE
+)
+
+log_rate_compare
+```
+
+## 5.8 Models by party type
+
+The same form as the final model, with the log of population density, for each party type:
+```{r}
+model_mv <- lm(rate_mv ~ income_10k + log(density_1k) + pct_65plus, data = model_cc)
+model_cyc <- lm(rate_cyc ~ income_10k + log(density_1k) + pct_65plus, data = model_cc)
+model_ped <- lm(rate_ped ~ income_10k + log(density_1k) + pct_65plus, data = model_cc)
+model_moto <- lm(rate_moto ~ income_10k + log(density_1k) + pct_65plus, data = model_cc)
 
 summary(model_mv)
 summary(model_cyc)
 summary(model_ped)
 summary(model_moto)
+```
+
+Shapiro-Wilk test and Moran's I of the residuals:
+```{r}
+sw_mv <- shapiro.test(resid(model_mv))
+sw_cyc <- shapiro.test(resid(model_cyc))
+sw_ped <- shapiro.test(resid(model_ped))
+sw_moto <- shapiro.test(resid(model_moto))
+
+mi_mv <- lm.morantest(model_mv, lw, zero.policy = TRUE)
+mi_cyc <- lm.morantest(model_cyc, lw, zero.policy = TRUE)
+mi_ped <- lm.morantest(model_ped, lw, zero.policy = TRUE)
+mi_moto <- lm.morantest(model_moto, lw, zero.policy = TRUE)
+
+party_compare <- data.frame(
+  `Party type` = c("Motor vehicle", "Cyclist", "Pedestrian", "Motorcycle"),
+  R2 = round(c(summary(model_mv)$r.squared, summary(model_cyc)$r.squared,
+               summary(model_ped)$r.squared, summary(model_moto)$r.squared), 3),
+  AIC = round(c(AIC(model_mv), AIC(model_cyc), AIC(model_ped), AIC(model_moto)), 1),
+  `Shapiro-Wilk p` = format.pval(c(sw_mv$p.value, sw_cyc$p.value, sw_ped$p.value, sw_moto$p.value), digits = 3),
+  `Moran's I` = round(c(mi_mv$estimate[1], mi_cyc$estimate[1], mi_ped$estimate[1], mi_moto$estimate[1]), 3),
+  `Moran's I p` = round(c(mi_mv$p.value, mi_cyc$p.value, mi_ped$p.value, mi_moto$p.value), 3),
+  check.names = FALSE
+)
+
+party_compare
 ```
 
 # 6. Key results
@@ -492,10 +784,166 @@ key <- list(
   r2 = sm$r.squared,
   adj_r2 = sm$adj.r.squared,
   coefs = sm$coefficients,
-  resid_moran_I = unname(res_ols$estimate[1]),
-  resid_moran_p = res_ols$p.value,
-  lambda = sem$lambda
+  base_aic = AIC(collision_model),
+  base_resid_moran_I = unname(mi_ols_base$estimate[1]),
+  base_resid_moran_p = mi_ols_base$p.value,
+  final_ols_r2 = summary(final_ols)$r.squared,
+  final_ols_aic = AIC(final_ols),
+  final_sem_aic = AIC(final_sem),
+  final_sem_coefs = summary(final_sem)$Coef,
+  resid_moran_I = unname(res_sem$estimate[1]),
+  resid_moran_p = res_sem$p.value,
+  lambda = final_sem$lambda,
+  lambda_p = summary(final_sem)$LR1$p.value
 )
 
 str(key)
 ```
+
+# 7. Summary for the team
+
+This section explains the project in plain language: what we did, what we found, and what is left to write. The numbers are calculated when the file is knitted, so they always match the output above.
+
+```{r summary-numbers, echo=FALSE}
+# Collisions by party type
+party_counts <- table(collisions_raw$party_type)
+
+# Average, lowest and highest collision rate
+mean_rate <- mean(neighbourhood_data$collision_rate_per_1000)
+min_rate <- min(neighbourhood_data$collision_rate_per_1000)
+max_rate <- max(neighbourhood_data$collision_rate_per_1000)
+highest_hood <- neighbourhood_data$neighbourhood_name[which.max(neighbourhood_data$collision_rate_per_1000)]
+
+# Names of the High-High neighbourhoods in the LISA map
+hh_names <- neighbourhood_data$neighbourhood_name[neighbourhood_data$lisa_cluster == "High-High"]
+
+# Coefficients of the final model
+final_coef <- summary(final_sem)$Coef
+density_effect <- final_coef["log(density_1k)", "Estimate"] * log(2)
+
+# Coefficients of the log-rate check
+log_rate_coef <- summary(sem_log_rate)$Coef
+log_rate_change <- (2^log_rate_coef["log(density_1k)", "Estimate"] - 1) * 100
+
+# Coefficients of the party-type models
+coef_mv <- summary(model_mv)$coefficients
+coef_cyc <- summary(model_cyc)$coefficients
+coef_ped <- summary(model_ped)$coefficients
+coef_moto <- summary(model_moto)$coefficients
+```
+
+## 7.1 The project in one minute
+
+- **Question:** do neighbourhoods with lower income, more people per sq. km, or more older residents have more traffic collisions? And are high-collision neighbourhoods next to each other?
+- **Answer:** only **population density** matters, and it works the opposite way you might expect: **denser neighbourhoods have fewer collisions per resident**. Income and age do not have a clear effect.
+- **Best model:** a *spatial error model* with the *log* of population density (both explained in 7.2).
+- **Weak spot:** the model explains only about `r round(key$final_ols_r2 * 100)`% of the differences between neighbourhoods. Most of what causes collisions (like how much traffic passes through) is not in our data.
+
+## 7.2 Words you need to know
+
+| Term | What it means |
+|------|---------------|
+| Collision rate | Collisions in a neighbourhood per 1,000 people who live there, over all `r key$n_years` years together (not per year). |
+| p-value | Below 0.05 means "significant": the result is unlikely to be chance. |
+| Moran's I | Checks whether similar values sit next to each other on the map. Close to 0 means no pattern. |
+| LISA | The local version of Moran's I. It labels each neighbourhood as a hot spot (High-High), cold spot (Low-Low) or neither. |
+| OLS | Ordinary least squares, the normal linear regression (`lm()` in R). |
+| Residuals | What the model gets wrong for each neighbourhood (real value minus predicted value). |
+| AIC | A score for comparing models. **Lower is better.** |
+| Shapiro-Wilk test | Checks whether the residuals look normal (bell-shaped). p below 0.05 means they are **not** normal. |
+| Log / inverse | Ways of reshaping a skewed variable: log(x) or 1/x. Useful when the points bunch up on one side of a scatterplot. |
+| Spatial error model | A regression that also allows neighbouring neighbourhoods to share errors. We use it when the OLS residuals form a pattern on the map. |
+| Lambda | Part of the spatial error model: how strongly neighbouring neighbourhoods share errors. Significant means the spatial model was needed. |
+
+## 7.3 The data
+
+- **Collisions:** `r format(key$n_collisions, big.mark = ",")` collisions from `r key$years[1]` to `r key$years[2]`, from the Toronto Police Service. Most of them (`r format(party_counts[["Motor Vehicle"]], big.mark = ",")`) involve only motor vehicles. There are also `r format(party_counts[["Pedestrian"]], big.mark = ",")` pedestrian, `r format(party_counts[["Cyclist"]], big.mark = ",")` cyclist and `r format(party_counts[["Motorcycle"]], big.mark = ",")` motorcycle collisions.
+- **Neighbourhoods:** Toronto's `r key$n_hoods` neighbourhoods.
+- **Census (2021):** median household income, population density, and % of residents aged 65+.
+- **Collision rate:** on average `r round(mean_rate)` per 1,000 residents over the whole period (about `r round(mean_rate / key$n_years)` per year). The lowest is `r round(min_rate)`; the highest is `r round(max_rate)`, in `r highest_hood`.
+- The collision file is too big for GitHub. `README.md` explains how to download it.
+
+## 7.4 What we did and what we found
+
+| Step | What we did | What we found |
+|------|-------------|---------------|
+| 1. Point pattern (section 2) | Mapped every collision and made a density map for each party type. | Collisions are clustered, but that is expected because they happen on roads. We only keep the density map in the report, as a picture of where collisions happen. |
+| 2. Rates and maps (section 3) | Turned the counts into collisions per 1,000 residents and mapped them. | Rates are highest downtown and in some parts of Scarborough. |
+| 3. Map pattern (section 4) | Moran's I and LISA on the collision rate. | The pattern is weak and **not significant** (p = `r round(key$moran_p, 3)`). LISA finds `r key$n_HH` hot spots, but only `r sum(lisa_adj_p <= 0.05)` stays significant after correcting for running many tests. |
+| 4. Basic regression (section 5.1) | OLS of the rate on income, density and % 65+. | Explains only `r round(key$r2 * 100)`% of the differences. The residuals **do** form a map pattern (p = `r round(key$base_resid_moran_p, 3)`) and are not normal. |
+| 5. Transformations (section 5.4) | Tried the log and 1/x of each variable, **one at a time**, as the prof asked. | Only density matters. The log of density doubles the explained share (to `r round(key$final_ols_r2 * 100)`%) and lowers the AIC. Income and age barely change. |
+| 6. Spatial error models (section 5.5) | Fitted a spatial error model for each of the 7 models in step 5. | All of them remove the map pattern from the residuals. |
+| 7. Pick the best (section 5.6) | Lowest AIC among the models with no pattern left in the residuals. | **Spatial error model with the log of density** (AIC `r round(key$final_sem_aic, 1)`, compared with `r round(key$base_aic, 1)` for the basic model). |
+| 8. Checks (sections 5.7 and 5.8) | Refitted the best model with the log of the rate, and for each party type. | Same main result with normal residuals. Party types behave differently (see 7.6). |
+
+## 7.5 The final model in plain words
+
+- **Density** is the only significant variable (p = `r signif(final_coef["log(density_1k)", "Pr(>|z|)"], 2)`). **If a neighbourhood had twice the population density, we would expect about `r round(abs(density_effect))` fewer collisions per 1,000 residents** (over the whole period), with income and age kept the same.
+- **Income** and **% aged 65+** are **not significant** (p = `r round(final_coef["income_10k", "Pr(>|z|)"], 2)` and `r round(final_coef["pct_65plus", "Pr(>|z|)"], 2)`).
+- **Lambda** is significant (p = `r round(key$lambda_p, 3)`), so neighbouring neighbourhoods do share something the model does not measure, and the spatial model was the right choice.
+- **Why would density lower the rate?** The rate divides by the people who *live* in a neighbourhood, but collisions also happen to people who *drive through* it. Low-density areas often have highways, big roads, industrial parks and malls: lots of traffic, few residents, so a high rate per resident. Downtown is the exception: it is dense but has high rates because of the many commuters and visitors.
+- **The residuals are not normal** in the main model. To check that this does not change the answer, we used the log of the collision rate instead. Then the residuals are normal (Shapiro-Wilk p = `r round(sw_sem_log_rate$p.value, 3)`), and the answer is the same: only density is significant, and doubling density lowers the rate by about `r round(abs(log_rate_change))`%.
+
+## 7.6 Results by party type
+
+These are simple OLS models with the same variables as the final model. Their residuals still form a map pattern, so treat them as a first look only.
+
+| Party type | What stands out |
+|------------|-----------------|
+| Motor vehicle | Same as the total: fewer collisions where density is higher (p = `r signif(coef_mv["log(density_1k)", "Pr(>|t|)"], 2)`) and where more residents are 65+ (p = `r round(coef_mv["pct_65plus", "Pr(>|t|)"], 3)`). |
+| Cyclist | The opposite of the total: **more** collisions where density is higher (p = `r round(coef_cyc["log(density_1k)", "Pr(>|t|)"], 3)`), probably because more people cycle in dense areas. |
+| Pedestrian | Fewer collisions where more residents are 65+ (p = `r round(coef_ped["pct_65plus", "Pr(>|t|)"], 3)`). Lower-income areas have slightly more, but this is just above 0.05 (p = `r round(coef_ped["income_10k", "Pr(>|t|)"], 3)`). |
+| Motorcycle | Fewer collisions where more residents are 65+ (p = `r signif(coef_moto["pct_65plus", "Pr(>|t|)"], 2)`). Density and income do not matter. |
+
+## 7.7 Where things are in the final report
+
+Table and figure numbers will change as text is added, so look for these captions:
+
+| Caption starts with | What it is for |
+|---------------------|----------------|
+| Kernel density of collisions | Where collisions happen, by party type |
+| Traffic collisions per 1,000 residents | Map of the rate |
+| Moran scatterplot / Local Moran's I (LISA) | The map pattern of the rate |
+| Collision rate against median household income and population density | Scatterplots with a smooth (LOESS) trend line. For density the trend drops fast at low values and then levels off, which is why the log of density works |
+| Linear models with one covariate transformed | The 7 OLS models |
+| Lagrange multiplier tests | Why we chose a spatial error model |
+| Spatial error models with one covariate transformed | The 7 spatial error models |
+| Final model | The numbers to explain in the Analysis |
+| Final model as a linear, spatial error and spatial lag model | Shows the spatial error model removes the map pattern |
+| Normal Q-Q plots / Final model with the log of the collision rate | The normality check |
+| Final model form fitted to the collision rate of each party type | Party-type results |
+
+## 7.8 What is left to write
+
+**Done:** Data, Methods, and all the Results tables and figures.
+
+**Still empty:** Introduction, Background, Study Area text, Analysis, Limitations, Conclusion.
+
+**Analysis** should cover:
+
+1. Density is the main result, and it lowers the rate. Explain why (people who live there versus people who drive through), and why downtown is different.
+2. Income and age are not significant once density is in the model.
+3. The spatial error model removed the map pattern from the residuals, and lambda shows something spatial is missing from our variables.
+4. Cyclists are different (more collisions in dense areas), and pedestrian collisions are slightly higher in lower-income areas.
+5. The hot spots: most are downtown, and two are in Scarborough (Dorset Park and Bendale-Glen Andrew), possibly because of busy arterial roads.
+
+**Limitations** should cover:
+
+1. The model explains only a small part of the differences between neighbourhoods.
+2. Missing data: traffic volume, road length and type, number of intersections, and commuters.
+3. Dividing by residents makes the rate look high in places with few residents but lots of traffic.
+4. The residuals of the main model are not normal (but the log-rate check gives the same answer).
+5. Collision locations are rounded to intersections, and collisions outside any neighbourhood were dropped.
+6. The census is from 2021, but the collisions cover `r key$years[1]` to `r key$years[2]`.
+7. The results describe neighbourhoods, not individual people (ecological fallacy).
+8. Different neighbourhood boundaries could give different results (modifiable areal unit problem).
+
+**Conclusion:** answer the question in two or three sentences using 7.1, then one sentence on future work (adding traffic volume and road data).
+
+## 7.9 Mistakes to avoid when writing
+
+- **Don't** say the collision rate is significantly clustered. It is not (p = `r round(key$moran_p, 3)`). The map pattern that matters is in the **residuals** of the regression.
+- **Don't** call the rate "per year". It covers all `r key$n_years` years together.
+- **Don't** compare the AIC of the log-rate model with the other models. It uses a different response, so the numbers are not comparable.
+- **Don't** say density "causes" fewer collisions. Say it "is associated with" fewer collisions.
+- **After changing this file**, knit `final_report.Rmd` again so the report picks up the change.
